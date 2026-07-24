@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; script-src 'self'" />
+  <title>Nexo Browser</title>
+  <link rel="stylesheet" href="launcher.css" />
+</head>
+<body>
+  <div class="frame">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-eyebrow">MULTI-ACCOUNT CONSOLE</span>
+        <h1 class="brand-title">Nexo Browser</h1>
+      </div>
+      <div class="header-actions">
+        <button class="btn btn-ghost" id="settingsBtn">Settings</button>
+        <button class="btn btn-ghost" id="importBtn">Import</button>
+        <button class="btn btn-ghost" id="exportBtn">Export</button>
+        <button class="btn btn-ghost" id="fullBackupBtn" title="Copies actual login/session data, not just names and colors">Full backup</button>
+        <button class="btn btn-ghost" id="fullRestoreBtn">Restore backup</button>
+        <button class="btn btn-ghost" id="selectModeBtn">Select</button>
+        <button class="btn btn-accent" id="launchSelectedBtn" hidden>Launch selected</button>
+        <button class="btn btn-primary" id="addAccountBtn">+ New account</button>
+      </div>
+    </header>
+
+    <div class="search-row">
+      <input type="text" id="searchInput" class="search-input" placeholder="Search accounts…" autocomplete="off" />
+      <button class="btn btn-ghost" id="viewToggleBtn">List view</button>
+    </div>
+
+    <main class="grid" id="grid">
+      <!-- account tiles injected here -->
+    </main>
+
+    <p class="empty-hint" id="emptyHint" hidden>
+      No accounts yet. Add one to open its own isolated Google session.
+    </p>
+  </div>
+
+  <div class="toast-container" id="toastContainer"></div>
+
+  <!-- Create / edit modal -->
+  <div class="modal-backdrop" id="modalBackdrop" hidden>
+    <div class="modal">
+      <h2 class="modal-title" id="modalTitle">New account</h2>
+      <label class="field">
+        <span>Name</span>
+        <input type="text" id="fieldName" placeholder="Work Gmail" autocomplete="off" />
+      </label>
+      <label class="field">
+        <span>Start URL</span>
+        <input type="text" id="fieldUrl" placeholder="https://mail.google.com" autocomplete="off" />
+      </label>
+      <label class="field">
+        <span>Group (optional)</span>
+        <input type="text" id="fieldGroup" placeholder="Work, Personal, Clients…" list="groupOptions" autocomplete="off" />
+        <datalist id="groupOptions"></datalist>
+      </label>
+      <label class="field">
+        <span>Tag color</span>
+        <div class="swatches" id="swatches"></div>
+      </label>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="modalCancel">Cancel</button>
+        <button class="btn btn-primary" id="modalSave">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Remove confirm -->
+  <div class="modal-backdrop" id="removeBackdrop" hidden>
+    <div class="modal">
+      <h2 class="modal-title">Remove account</h2>
+      <p class="modal-copy" id="removeCopy"></p>
+      <label class="checkbox-row">
+        <input type="checkbox" id="wipeDataCheckbox" />
+        <span>Also sign out and erase this account's stored login data</span>
+      </label>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="removeCancel">Cancel</button>
+        <button class="btn btn-danger" id="removeConfirm">Remove</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings -->
+  <div class="modal-backdrop" id="settingsBackdrop" hidden>
+    <div class="modal">
+      <h2 class="modal-title">Settings</h2>
+      <label class="field">
+        <span>Idle auto-pause (minutes, 0 = off)</span>
+        <input type="number" id="settingIdleTimeout" min="0" step="1" />
+      </label>
+      <label class="field">
+        <span>Dashboard hotkey</span>
+        <input type="text" id="settingHotkey" placeholder="Control+Alt+N" autocomplete="off" />
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" id="settingLaunchAtLogin" />
+        <span>Launch Nexo Browser when Windows starts (to tray)</span>
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" id="settingNotifications" />
+        <span>Desktop notifications for tab activity</span>
+      </label>
+      <label class="field">
+        <span>Theme</span>
+        <select id="settingTheme">
+          <option value="dark">Dark</option>
+          <option value="light">Light</option>
+        </select>
+      </label>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="settingsCancel">Close</button>
+        <button class="btn btn-primary" id="settingsSave">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- History -->
+  <div class="modal-backdrop" id="historyBackdrop" hidden>
+    <div class="modal modal-wide">
+      <h2 class="modal-title" id="historyTitle">History</h2>
+      <input type="text" id="historySearch" class="search-input" placeholder="Search history…" autocomplete="off" />
+      <div class="history-list" id="historyList"></div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="historyClearBtn">Clear history</button>
+        <button class="btn btn-primary" id="historyCloseBtn">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="launcher.js"></script>
+</body>
+</html>
