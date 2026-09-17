@@ -1,23 +1,32 @@
+/* =====================================================================
+   Nexo Browser — Tabbed browser chrome
+   ===================================================================== */
+
 :root {
-  --bg: #0b0c10;
-  --strip: #16181f;
-  --panel-alt: #1b1e27;
-  --border: #2a2e3a;
-  --text: #d9dce3;
-  --text-dim: #7a7f8c;
-  --accent: #ffb454;
-  --accent-2: #7c6fe0;
-  --danger: #e0668f;
-  --font-body: Inter, -apple-system, "Segoe UI", system-ui, sans-serif;
+  --bg: #0a0a0c;
+  --strip: #101012;
+  --panel-alt: #18181c;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --text: #eef0f4;
+  --text-dim: #93959f;
+  --text-faint: #5b5d66;
+  --accent: #ff3319;
+  --accent-glow: rgba(255, 51, 25, 0.5);
+  --danger: #ff5c5c;
+  --font-body: "Inter", -apple-system, "Segoe UI", system-ui, sans-serif;
+  --ease: cubic-bezier(0.2, 0.7, 0.3, 1);
 }
 
 html[data-theme="light"] {
-  --bg: #f4f5f8;
+  --bg: #f3f2f0;
   --strip: #ffffff;
   --panel-alt: #ffffff;
-  --border: #dcdfe6;
-  --text: #23262f;
-  --text-dim: #6b7080;
+  --border: rgba(20, 16, 14, 0.1);
+  --border-strong: rgba(20, 16, 14, 0.18);
+  --text: #1a1a1d;
+  --text-dim: #6c6d75;
+  --text-faint: #a3a4ac;
 }
 
 * { box-sizing: border-box; }
@@ -31,13 +40,13 @@ html, body {
 }
 
 *:focus-visible {
-  outline: 2px solid var(--accent-2);
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
 ::selection {
-  background: var(--accent-2);
-  color: #f4f2ff;
+  background: var(--accent);
+  color: #fff8f6;
 }
 
 .tabstrip {
@@ -62,7 +71,7 @@ html, body {
   align-items: center;
   gap: 8px;
   padding: 0 10px 0 14px;
-  min-width: 120px;
+  min-width: 124px;
   max-width: 200px;
   border-right: 1px solid var(--border);
   color: var(--text-dim);
@@ -70,6 +79,11 @@ html, body {
   cursor: pointer;
   position: relative;
   white-space: nowrap;
+  transition: background 0.12s var(--ease), color 0.12s var(--ease);
+}
+.tab:hover {
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
 }
 
 .tab.active {
@@ -84,6 +98,7 @@ html, body {
   bottom: -1px;
   height: 2px;
   background: var(--accent);
+  box-shadow: 0 0 6px 0 var(--accent-glow);
 }
 
 .tab .dot {
@@ -98,6 +113,7 @@ html, body {
   height: 14px;
   flex-shrink: 0;
   object-fit: contain;
+  border-radius: 3px;
 }
 
 .tab .pin-mark {
@@ -137,9 +153,10 @@ html, body {
   min-width: 8px;
   height: 8px;
   border-radius: 999px;
-  background: #e0668f;
-  color: #2a0512;
+  background: var(--danger);
+  color: #2a0505;
   font-size: 10px;
+  font-weight: 700;
   line-height: 8px;
   text-align: center;
   padding: 0 3px;
@@ -160,6 +177,7 @@ html, body {
   cursor: pointer;
   padding: 4px;
   border-radius: 4px;
+  flex-shrink: 0;
 }
 .tab .tab-close:hover {
   opacity: 1;
@@ -171,14 +189,21 @@ html, body {
   border: none;
   border-left: 1px solid var(--border);
   background: transparent;
-  color: var(--text-dim);
+  color: var(--text-faint);
   font-size: 18px;
   cursor: pointer;
   -webkit-app-region: no-drag;
+  transition: color 0.15s var(--ease), background 0.15s var(--ease);
 }
 .new-tab-btn:hover {
   color: var(--accent);
-  background: rgba(255, 180, 84, 0.08);
+  background: rgba(255, 51, 25, 0.08);
+}
+.new-tab-btn.all-muted {
+  color: var(--danger);
+}
+.new-tab-btn.all-muted:hover {
+  background: rgba(255, 92, 92, 0.1);
 }
 
 .addressbar {
@@ -201,10 +226,11 @@ html, body {
   border-radius: 6px;
   cursor: pointer;
   flex-shrink: 0;
+  transition: color 0.12s var(--ease), background 0.12s var(--ease);
 }
 .addr-btn:hover {
   color: var(--text);
-  background: rgba(127, 127, 127, 0.12);
+  background: rgba(127, 127, 127, 0.14);
 }
 .addr-btn:disabled {
   opacity: 0.3;
@@ -221,19 +247,21 @@ html, body {
   border-radius: 7px;
   color: var(--text);
   font-size: 12.5px;
-  padding: 6px 10px;
+  padding: 6px 11px;
   font-family: var(--font-body);
+  transition: border-color 0.15s var(--ease);
 }
+.url-input::placeholder { color: var(--text-faint); }
 .url-input:focus {
   outline: none;
-  border-color: var(--accent-2);
+  border-color: var(--accent);
 }
 
 .auto-refresh-select {
   background-color: var(--bg);
   background-image:
-    linear-gradient(45deg, transparent 50%, var(--text-dim) 50%),
-    linear-gradient(135deg, var(--text-dim) 50%, transparent 50%);
+    linear-gradient(45deg, transparent 50%, var(--text-faint) 50%),
+    linear-gradient(135deg, var(--text-faint) 50%, transparent 50%);
   background-position: calc(100% - 12px) center, calc(100% - 7px) center;
   background-size: 5px 5px, 5px 5px;
   background-repeat: no-repeat;
@@ -243,11 +271,33 @@ html, body {
   border-radius: 7px;
   color: var(--text-dim);
   font-size: 11.5px;
-  padding: 5px 24px 5px 6px;
+  padding: 5px 24px 5px 8px;
   font-family: var(--font-body);
   flex-shrink: 0;
   max-width: 130px;
   cursor: pointer;
+  transition: border-color 0.15s var(--ease);
+}
+.auto-refresh-select:hover { border-color: var(--border-strong); }
+
+.zoom-indicator {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-dim);
+  font-family: var(--font-body);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 5px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.15s var(--ease), border-color 0.15s var(--ease), background 0.15s var(--ease);
+}
+.zoom-indicator[hidden] { display: none; }
+.zoom-indicator:hover {
+  color: var(--accent);
+  border-color: rgba(255, 51, 25, 0.4);
+  background: var(--accent-soft, rgba(255, 51, 25, 0.08));
 }
 
 /* --- de-defaulted scrollbars --- */
@@ -260,11 +310,11 @@ html, body {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: var(--border);
+  background: var(--border-strong);
   border-radius: 6px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--text-dim);
+  background: var(--text-faint);
 }
 ::-webkit-scrollbar-corner {
   background: transparent;
@@ -296,14 +346,15 @@ html, body {
   padding: 6px 10px;
   font-family: var(--font-body);
 }
+.find-input::placeholder { color: var(--text-faint); }
 .find-input:focus {
   outline: none;
-  border-color: var(--accent-2);
+  border-color: var(--accent);
 }
 
 .find-count {
   font-size: 11.5px;
-  color: var(--text-dim);
+  color: var(--text-faint);
   min-width: 50px;
 }
 
@@ -312,10 +363,14 @@ html, body {
   align-items: center;
   justify-content: center;
   height: calc(100% - 84px);
-  color: var(--text-dim);
+  color: var(--text-faint);
   font-size: 13px;
   text-align: center;
   padding: 0 40px;
+}
+.empty-state strong {
+  color: var(--accent);
+  font-weight: 700;
 }
 .empty-state[hidden] {
   display: none;

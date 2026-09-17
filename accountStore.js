@@ -36,7 +36,7 @@ class AccountStore {
     return this.accounts.find((a) => a.id === id) || null;
   }
 
-  create({ name, color, startUrl, group }) {
+  create({ name, color, startUrl, group, autoRefreshMinutes }) {
     const id = crypto.randomUUID();
     const account = {
       id,
@@ -46,7 +46,7 @@ class AccountStore {
       group: group && group.trim() ? group.trim() : '',
       pinned: false,
       zoomFactor: 1,
-      autoRefreshMinutes: 0,
+      autoRefreshMinutes: Math.max(0, parseInt(autoRefreshMinutes, 10) || 0),
       partition: `persist:acct-${id}`,
       createdAt: Date.now()
     };
@@ -91,6 +91,25 @@ class AccountStore {
     this.accounts.push(account);
     this._save();
     return account;
+  }
+
+  // Persists a full drag-and-drop reorder from the launcher. orderedIds is
+  // every account id in its new display order; anything missing (should
+  // never happen, but defensive) is appended at the end so nothing is lost.
+  reorder(orderedIds) {
+    const byId = new Map(this.accounts.map((a) => [a.id, a]));
+    const next = [];
+    for (const id of orderedIds) {
+      const acc = byId.get(id);
+      if (acc) {
+        next.push(acc);
+        byId.delete(id);
+      }
+    }
+    for (const leftover of byId.values()) next.push(leftover);
+    this.accounts = next;
+    this._save();
+    return this.accounts;
   }
 
   remove(id) {

@@ -9,13 +9,14 @@
 <body>
   <div class="tabstrip" id="tabstrip">
     <div class="tabs" id="tabs"><!-- tabs injected here --></div>
-    <button class="new-tab-btn" id="newTabBtn" title="Open another account">+</button>
+    <button class="new-tab-btn" id="muteAllBtn" aria-label="Mute all tabs" title="Mute all tabs" hidden>🔊</button>
+    <button class="new-tab-btn" id="newTabBtn" aria-label="Open another account" title="Open another account">+</button>
   </div>
 
   <div class="addressbar" id="addressbar">
-    <button class="addr-btn" id="backBtn" title="Back">←</button>
-    <button class="addr-btn" id="forwardBtn" title="Forward">→</button>
-    <button class="addr-btn" id="reloadBtn" title="Reload">⟳</button>
+    <button class="addr-btn" id="backBtn" aria-label="Back" title="Back">←</button>
+    <button class="addr-btn" id="forwardBtn" aria-label="Forward" title="Forward">→</button>
+    <button class="addr-btn" id="reloadBtn" aria-label="Reload" title="Reload">⟳</button>
     <input type="text" id="urlInput" class="url-input" placeholder="Search or enter address" autocomplete="off" />
     <select id="autoRefreshSelect" class="auto-refresh-select" title="Auto-refresh this account">
       <option value="0">No auto-refresh</option>
@@ -25,14 +26,15 @@
       <option value="30">Every 30 min</option>
       <option value="60">Every 60 min</option>
     </select>
+    <button class="zoom-indicator" id="zoomIndicator" aria-label="Reset zoom" title="Click to reset zoom" hidden>100%</button>
   </div>
 
   <div class="find-bar" id="findBar" hidden>
     <input type="text" id="findInput" class="find-input" placeholder="Find in page…" autocomplete="off" />
     <span class="find-count" id="findCount"></span>
-    <button class="addr-btn" id="findPrevBtn" title="Previous match">▲</button>
-    <button class="addr-btn" id="findNextBtn" title="Next match">▼</button>
-    <button class="addr-btn" id="findCloseBtn" title="Close">✕</button>
+    <button class="addr-btn" id="findPrevBtn" aria-label="Previous match" title="Previous match">▲</button>
+    <button class="addr-btn" id="findNextBtn" aria-label="Next match" title="Next match">▼</button>
+    <button class="addr-btn" id="findCloseBtn" aria-label="Close" title="Close">✕</button>
   </div>
 
   <div class="empty-state" id="emptyState" hidden>

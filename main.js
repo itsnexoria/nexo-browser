@@ -34,9 +34,24 @@ const TAB_BAR_HEIGHT = 44;
 const ADDRESS_BAR_HEIGHT = 40;
 const CHROME_HEIGHT = TAB_BAR_HEIGHT + ADDRESS_BAR_HEIGHT;
 
+// "sidebar" layout mode: one thin top bar (title/nav/url) plus a left
+// column listing accounts instead of a horizontal tab strip. Same tabs
+// Map, same WebContentsViews — only the chrome window's own HTML/preload
+// and the offsets fed into layoutActiveView() differ.
+const SIDEBAR_TOPBAR_HEIGHT = 40;
+const SIDEBAR_WIDTH = 220;
+
 // How long a tab can be unresponsive before Nexo Browser reloads it for you.
 const UNRESPONSIVE_RELOAD_MS = 20 * 1000;
 const IDLE_CHECK_INTERVAL_MS = 60 * 1000;
+
+// The find bar lives in the chrome window's own HTML, underneath the
+// active tab's WebContentsView (a real, always-on-top native layer) —
+// so unless we grow the view's top offset while it's open, the find bar
+// renders but is fully covered and invisible. Renderer tells us via
+// tabs:setFindBarVisible whenever it shows/hides the bar.
+const FIND_BAR_HEIGHT = 40;
+let findBarVisible = false;
 
 const APP_ICON = path.join(__dirname, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon-512.png');
 const TRAY_ICON = path.join(__dirname, 'assets', 'tray-icon.png');
@@ -142,6 +157,10 @@ function broadcastFavicon(id) {
 // Browser window (tab strip chrome + one WebContentsView per open tab)
 // ---------------------------------------------------------------------
 
+function currentLayoutMode() {
+  return settingsStore.get().layoutMode === 'sidebar' ? 'sidebar' : 'tabs';
+}
+
 function createBrowserWindow() {
   browserWindow = new BrowserWindow({
     width: BROWSER_WIDTH,
@@ -153,13 +172,16 @@ function createBrowserWindow() {
     icon: APP_ICON,
     show: false,
     webPreferences: {
+      // Same bridge (window.nexoTabs) for both chromes — sidebar.html
+      // uses the identical tabs:* / settings:* IPC surface as browser.html.
       preload: path.join(__dirname, 'src', 'browserChromePreload.js'),
       contextIsolation: true,
       nodeIntegration: false
     }
   });
 
-  browserWindow.loadFile(path.join(__dirname, 'src', 'browser.html'));
+  const chromeFile = currentLayoutMode() === 'sidebar' ? 'sidebar.html' : 'browser.html';
+  browserWindow.loadFile(path.join(__dirname, 'src', chromeFile));
   browserWindow.webContents.on('before-input-event', handleShortcutInput);
 
   browserWindow.on('resize', layoutActiveView);
@@ -269,12 +291,63 @@ function layoutActiveView() {
   const entry = tabs.get(activeTabId);
   if (!entry) return;
   const { width, height } = browserWindow.getContentBounds();
+  const findExtra = findBarVisible ? FIND_BAR_HEIGHT : 0;
+
+  if (currentLayoutMode() === 'sidebar') {
+    const topOffset = SIDEBAR_TOPBAR_HEIGHT + findExtra;
+    entry.view.setBounds({
+      x: SIDEBAR_WIDTH,
+      y: topOffset,
+      width: Math.max(0, width - SIDEBAR_WIDTH),
+      height: Math.max(0, height - topOffset)
+    });
+    return;
+  }
+
+  const topOffset = CHROME_HEIGHT + findExtra;
   entry.view.setBounds({
     x: 0,
-    y: CHROME_HEIGHT,
+    y: topOffset,
     width,
-    height: Math.max(0, height - CHROME_HEIGHT)
+    height: Math.max(0, height - topOffset)
   });
+}
+
+// Swaps the browser chrome window for the other layout without touching
+// any open tab's WebContentsView (those live in `tabs`, independent of
+// which window they're attached to) — the active one just gets detached
+// and reattached into the freshly created window.
+function applyLayoutMode() {
+  const hadWindow = browserWindow && !browserWindow.isDestroyed();
+  const wasVisible = hadWindow && browserWindow.isVisible();
+  const prevActiveId = activeTabId;
+
+  if (hadWindow) {
+    if (activeTabId) {
+      const entry = tabs.get(activeTabId);
+      if (entry && entry.view) {
+        try { browserWindow.contentView.removeChildView(entry.view); } catch (err) { /* best-effort */ }
+      }
+      stopThumbnailLoop(activeTabId);
+    }
+    // Remove listeners first: 'close' would otherwise try to hide-not-close
+    // this window, and 'closed' firing after we've already assigned the
+    // *new* window below would wipe out that reference instead of this one.
+    browserWindow.removeAllListeners('close');
+    browserWindow.removeAllListeners('closed');
+    browserWindow.destroy();
+    browserWindow = null;
+    findBarVisible = false; // fresh chrome window starts with the find bar closed
+  }
+
+  if (prevActiveId) {
+    activeTabId = null;
+    createBrowserWindow();
+    activateTab(prevActiveId, { show: wasVisible });
+  } else if (wasVisible) {
+    ensureBrowserWindow();
+    browserWindow.show();
+  }
 }
 
 async function captureThumbnail(id) {
@@ -359,6 +432,14 @@ function updateOverlayIcon() {
   }
 }
 
+// Strips characters that are unsafe in a folder name on Windows/macOS/
+// Linux, so an account named "Client: Acme / Support" doesn't break
+// mkdir. Falls back to the account id if the name sanitizes to nothing.
+function safeFolderName(name) {
+  const cleaned = String(name || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
+  return cleaned || 'account';
+}
+
 // Opens (creating if needed) an account as a tab. Everything else that
 // was active gets detached when a new tab is activated — a WebContentsView
 // that isn't attached to a window does no painting and gets backgrounded
@@ -371,6 +452,43 @@ function updateOverlayIcon() {
 // 15 tabs cost nothing until you actually click on each one.
 function materializeTabView(entry) {
   const account = entry.account;
+
+  // Every account has its own partition/session, so permissions need to be
+  // scoped per-account too — the whole point of a multi-account browser is
+  // that one login shouldn't leak into another, and that includes a stray
+  // "Allow" on a camera/mic/location prompt. There's no UI here for a user
+  // to pick per-account exceptions, so the policy is a flat default:
+  // camera, microphone, and geolocation are denied outright; notifications
+  // and clipboard access are allowed since enough real webmail/chat
+  // accounts depend on them that blanket-denying would break normal use.
+  const acctSession = session.fromPartition(account.partition);
+  acctSession.setPermissionRequestHandler((_wc, permission, callback) => {
+    const allowed = permission === 'notifications' || permission === 'clipboard-sanitized-write' || permission === 'clipboard-read';
+    callback(allowed);
+  });
+
+  // Downloads land in a per-account subfolder instead of Electron's
+  // default (dumping every account straight into the shared Downloads
+  // folder, where two accounts fetching "invoice.pdf" would collide).
+  // Only wire this once per partition/session, not once per materialize —
+  // otherwise reopening the same account repeatedly would stack up
+  // duplicate listeners and notify twice per download.
+  if (!acctSession.__nexoDownloadHandlerAttached) {
+    acctSession.__nexoDownloadHandlerAttached = true;
+    acctSession.on('will-download', (_event, item) => {
+      const folder = path.join(app.getPath('downloads'), 'Nexo Browser', safeFolderName(account.name));
+      try {
+        fs.mkdirSync(folder, { recursive: true });
+        item.setSavePath(path.join(folder, item.getFilename()));
+      } catch (err) {
+        // best-effort — falls back to Electron's default prompt/location
+      }
+      item.once('done', (_e, state) => {
+        if (state === 'completed') maybeNotify(account, `Downloaded ${item.getFilename()}`);
+      });
+    });
+  }
+
   const view = new WebContentsView({
     webPreferences: {
       partition: account.partition,
@@ -667,6 +785,51 @@ function handleShortcutInput(event, input) {
   }
 }
 
+// A detached window's webContents keeps the `handleShortcutInput`
+// listener it was given back when it was a normal tab (EventEmitter
+// listeners don't move with the view) — so without this, every one of
+// those shortcuts (tab-switch, Ctrl+W, find, even zoom) would silently
+// act on the MAIN window's active tab instead of the detached one the
+// user is actually looking at. This replaces that listener with one
+// scoped to just this window: only the shortcuts that make sense for a
+// single, chromeless account window.
+function handleDetachedShortcutInput(id) {
+  return (event, input) => {
+    if (input.type !== 'keyDown') return;
+    const ctrl = input.control || input.meta;
+    if (!ctrl) return;
+    const detached = detachedWindows.get(id);
+    if (!detached || detached.win.isDestroyed()) return;
+
+    if (input.key.toLowerCase() === 'w') {
+      event.preventDefault();
+      detached.win.close();
+    } else if (input.key === '=' || input.key === '+') {
+      event.preventDefault();
+      setDetachedZoom(id, (detached.account.zoomFactor || 1) + 0.1);
+    } else if (input.key === '-') {
+      event.preventDefault();
+      setDetachedZoom(id, (detached.account.zoomFactor || 1) - 0.1);
+    } else if (input.key === '0') {
+      event.preventDefault();
+      setDetachedZoom(id, 1);
+    }
+    // Tab cycling, Ctrl+1-9, find-in-page, and reopen-last-closed all
+    // depend on the main tab strip/find bar, which a detached window
+    // doesn't have — intentionally left unhandled here rather than
+    // falling through to the main-window versions.
+  };
+}
+
+function setDetachedZoom(id, factor) {
+  const detached = detachedWindows.get(id);
+  if (!detached) return;
+  const clamped = Math.max(0.25, Math.min(3, factor));
+  try { detached.view.webContents.setZoomFactor(clamped); } catch (err) { /* best-effort */ }
+  detached.account.zoomFactor = clamped;
+  store.update(id, { zoomFactor: clamped });
+}
+
 function togglePin(id) {
   const account = store.get(id);
   if (!account) return;
@@ -730,6 +893,8 @@ function detachTab(id) {
   });
   win.contentView.addChildView(entry.view);
   try { entry.view.webContents.setAudioMuted(false); } catch (err) { /* best-effort */ }
+  entry.view.webContents.removeListener('before-input-event', handleShortcutInput);
+  entry.view.webContents.on('before-input-event', handleDetachedShortcutInput(id));
 
   const layout = () => {
     const { width, height } = win.getContentBounds();
@@ -959,9 +1124,21 @@ function maybeNotify(account, title) {
 ipcMain.handle('accounts:list', () => store.list());
 
 ipcMain.handle('accounts:create', (_e, payload) => {
-  const account = store.create(payload || {});
+  const account = store.create({
+    autoRefreshMinutes: settingsStore.get().defaultAutoRefreshMinutes || 0,
+    ...(payload || {})
+  });
   refreshTrayMenu();
   return account;
+});
+
+// Drag-and-drop reorder from the launcher grid — orderedIds is every
+// account id (not just one group) since accountStore keeps one flat list.
+ipcMain.handle('accounts:reorder', (_e, orderedIds) => {
+  if (!Array.isArray(orderedIds)) return store.list();
+  const reordered = store.reorder(orderedIds);
+  sendToLauncher('accounts-changed');
+  return reordered;
 });
 
 ipcMain.handle('accounts:update', (_e, { id, patch }) => {
@@ -1079,6 +1256,9 @@ ipcMain.handle('settings:update', (_e, patch) => {
   if (updated.launchAtLogin !== before.launchAtLogin) {
     applyLoginItemSetting(updated.launchAtLogin);
   }
+  if (updated.layoutMode !== before.layoutMode) {
+    applyLayoutMode();
+  }
   broadcastSettings();
   return updated;
 });
@@ -1177,6 +1357,25 @@ ipcMain.handle('tabs:toggleMute', (_e, id) => {
   return entry.userMuted;
 });
 
+// Bulk control for the tab strip's "mute all" button. Pass explicit
+// `mute` to force a direction, or omit it to just toggle based on
+// whether anything is currently unmuted (mute wins ties, so one
+// noisy tab among many muted ones gets silenced rather than the
+// reverse).
+ipcMain.handle('tabs:muteAll', (_e, mute) => {
+  const shouldMute = typeof mute === 'boolean' ? mute : [...tabs.values()].some((e) => !e.userMuted);
+  for (const [id, entry] of tabs) {
+    entry.userMuted = shouldMute;
+    try {
+      entry.view.webContents.setAudioMuted(id === activeTabId ? shouldMute : true);
+    } catch (err) {
+      // best-effort
+    }
+  }
+  sendTabsToChrome();
+  return shouldMute;
+});
+
 // --- address bar: navigate/back/forward/reload act on whichever tab is active ---
 
 function resolveNavigationInput(input) {
@@ -1217,6 +1416,13 @@ ipcMain.handle('tabs:reloadActive', () => {
   return true;
 });
 
+// Lets the address bar's zoom indicator reset zoom with a click, mirroring
+// the Ctrl+0/+/- keyboard shortcuts that already exist for the active tab.
+ipcMain.handle('tabs:setZoom', (_e, factor) => {
+  setActiveZoom(typeof factor === 'number' ? factor : 1);
+  return true;
+});
+
 ipcMain.handle('tabs:setAutoRefresh', (_e, { id, minutes }) => {
   const account = store.update(id, { autoRefreshMinutes: Math.max(0, parseInt(minutes, 10) || 0) });
   const entry = tabs.get(id);
@@ -1243,6 +1449,14 @@ ipcMain.handle('tabs:stopFind', () => {
   const entry = activeTabId && tabs.get(activeTabId);
   if (entry) entry.view.webContents.stopFindInPage('clearSelection');
   return true;
+});
+
+// Renderer owns the find bar's own show/hide, but only main knows where
+// the native tab view is — so it reports visibility here and we grow or
+// shrink the view's bounds to actually make room for the bar.
+ipcMain.on('tabs:setFindBarVisible', (_e, visible) => {
+  findBarVisible = !!visible;
+  layoutActiveView();
 });
 
 ipcMain.handle('tabs:getAddressState', () => {

@@ -1,14 +1,16 @@
 {
   "name": "nexo-browser",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Nexo Browser - a multi-account browser shell. Each Google account lives in its own isolated, pausable window.",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
     "dist": "electron-builder --win",
+    "dist:linux": "electron-builder --linux deb",
     "release": "electron-builder --win --publish always"
   },
   "author": "Willem",
+  "homepage": "https://github.com/itsnexoria/nexo-browser",
   "license": "MIT",
   "dependencies": {
     "electron-updater": "^6.3.9"
@@ -41,6 +43,15 @@
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true
+    },
+    "linux": {
+      "target": ["deb"],
+      "icon": "assets/icon-512.png",
+      "category": "Network",
+      "maintainer": "Willem"
+    },
+    "deb": {
+      "depends": ["libgtk-3-0", "libnotify4", "libnss3", "libxss1", "libxtst6", "xdg-utils"]
     },
     "publish": [
       {

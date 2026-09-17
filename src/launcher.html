@@ -47,7 +47,7 @@
   <div class="toast-container" id="toastContainer"></div>
 
   <!-- Create / edit modal -->
-  <div class="modal-backdrop" id="modalBackdrop" hidden>
+  <div class="modal-backdrop" id="modalBackdrop" role="dialog" aria-modal="true" hidden>
     <div class="modal">
       <h2 class="modal-title" id="modalTitle">New account</h2>
       <label class="field">
@@ -75,7 +75,7 @@
   </div>
 
   <!-- Remove confirm -->
-  <div class="modal-backdrop" id="removeBackdrop" hidden>
+  <div class="modal-backdrop" id="removeBackdrop" role="dialog" aria-modal="true" hidden>
     <div class="modal">
       <h2 class="modal-title">Remove account</h2>
       <p class="modal-copy" id="removeCopy"></p>
@@ -91,7 +91,7 @@
   </div>
 
   <!-- Settings -->
-  <div class="modal-backdrop" id="settingsBackdrop" hidden>
+  <div class="modal-backdrop" id="settingsBackdrop" role="dialog" aria-modal="true" hidden>
     <div class="modal">
       <h2 class="modal-title">Settings</h2>
       <label class="field">
@@ -117,6 +117,24 @@
           <option value="light">Light</option>
         </select>
       </label>
+      <label class="field">
+        <span>Browser window layout</span>
+        <select id="settingLayout">
+          <option value="tabs">Tab strip (default)</option>
+          <option value="sidebar">Sidebar list</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Default auto-refresh for new accounts</span>
+        <select id="settingDefaultAutoRefresh">
+          <option value="0">No auto-refresh</option>
+          <option value="1">Every 1 min</option>
+          <option value="5">Every 5 min</option>
+          <option value="15">Every 15 min</option>
+          <option value="30">Every 30 min</option>
+          <option value="60">Every 60 min</option>
+        </select>
+      </label>
       <div class="modal-actions">
         <button class="btn btn-ghost" id="settingsCancel">Close</button>
         <button class="btn btn-primary" id="settingsSave">Save</button>
@@ -125,7 +143,7 @@
   </div>
 
   <!-- History -->
-  <div class="modal-backdrop" id="historyBackdrop" hidden>
+  <div class="modal-backdrop" id="historyBackdrop" role="dialog" aria-modal="true" hidden>
     <div class="modal modal-wide">
       <h2 class="modal-title" id="historyTitle">History</h2>
       <input type="text" id="historySearch" class="search-input" placeholder="Search history…" autocomplete="off" />
@@ -138,7 +156,7 @@
   </div>
 
   <!-- Resource usage -->
-  <div class="modal-backdrop" id="resourcesBackdrop" hidden>
+  <div class="modal-backdrop" id="resourcesBackdrop" role="dialog" aria-modal="true" hidden>
     <div class="modal modal-wide">
       <h2 class="modal-title">Resource usage</h2>
       <div class="resource-list" id="resourceList"></div>
@@ -149,7 +167,7 @@
   </div>
 
   <!-- Onboarding -->
-  <div class="modal-backdrop" id="onboardingBackdrop" hidden>
+  <div class="modal-backdrop" id="onboardingBackdrop" role="dialog" aria-modal="true" hidden>
     <div class="modal">
       <img src="../assets/icon-512.png" alt="Nexo Browser" class="onboarding-logo" />
       <h2 class="modal-title" id="onboardingTitle"></h2>

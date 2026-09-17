@@ -7,8 +7,16 @@ const DEFAULTS = {
   launchAtLogin: false,
   notificationsEnabled: true,
   theme: 'dark', // 'dark' | 'light'
+  layoutMode: 'tabs', // 'tabs' | 'sidebar'
   onboardingSeen: false,
-  lastBackupAt: null
+  lastBackupAt: null,
+  // Applied to every newly created account; existing accounts keep
+  // whatever they already had (changing this is not retroactive).
+  defaultAutoRefreshMinutes: 0,
+  // Display order of launcher group headers, most recently dragged
+  // arrangement wins; groups not listed here fall back to A-Z, and
+  // "Ungrouped" always renders last regardless of this list.
+  groupOrder: []
 };
 
 class SettingsStore {

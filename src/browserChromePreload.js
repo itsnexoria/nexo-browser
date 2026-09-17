@@ -8,15 +8,18 @@ contextBridge.exposeInMainWorld('nexoTabs', {
   showContextMenu: (id) => ipcRenderer.send('tabs:contextMenu', id),
   reorder: (ids) => ipcRenderer.invoke('tabs:reorder', ids),
   toggleMute: (id) => ipcRenderer.invoke('tabs:toggleMute', id),
+  muteAll: (mute) => ipcRenderer.invoke('tabs:muteAll', mute),
 
   navigate: (input) => ipcRenderer.invoke('tabs:navigateActive', input),
   goBack: () => ipcRenderer.invoke('tabs:goBack'),
   goForward: () => ipcRenderer.invoke('tabs:goForward'),
   reloadActive: () => ipcRenderer.invoke('tabs:reloadActive'),
+  setZoom: (factor) => ipcRenderer.invoke('tabs:setZoom', factor),
   setAutoRefresh: (id, minutes) => ipcRenderer.invoke('tabs:setAutoRefresh', { id, minutes }),
   getAddressState: () => ipcRenderer.invoke('tabs:getAddressState'),
   find: (query, forward, findNext) => ipcRenderer.invoke('tabs:find', { query, forward, findNext }),
   stopFind: () => ipcRenderer.invoke('tabs:stopFind'),
+  setFindBarVisible: (visible) => ipcRenderer.send('tabs:setFindBarVisible', visible),
   getSettings: () => ipcRenderer.invoke('settings:get'),
 
   onTabsUpdated: (cb) => {

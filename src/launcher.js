@@ -36,6 +36,50 @@ function saveCollapsedGroups() {
   localStorage.setItem('nexo-collapsed-groups', JSON.stringify([...collapsedGroups]));
 }
 
+// Cached so drag-and-drop (group headers) and tile reordering can read
+// groupOrder without an extra round trip on every render.
+let currentSettings = {};
+
+// Drag-and-drop state, mirroring the pattern already used for the tab
+// strip/sidebar list in browser.js / sidebar.js.
+let draggedAccountId = null;
+let draggedGroupKey = null;
+
+function moveAccountBefore(fromId, toId) {
+  if (fromId === toId) return;
+  const ids = accounts.map((a) => a.id);
+  const from = ids.indexOf(fromId);
+  const to = ids.indexOf(toId);
+  if (from === -1 || to === -1) return;
+  ids.splice(from, 1);
+  ids.splice(to, 0, fromId);
+  window.nexo.reorderAccounts(ids);
+}
+
+// Groups aren't a stored entity — they're just the distinct account.group
+// strings — so their order lives in settings.groupOrder instead. Anything
+// not in that list yet (a brand-new group name) falls back to A-Z, and
+// "Ungrouped" always renders last regardless.
+function orderGroupKeys(keys) {
+  const remembered = currentSettings.groupOrder || [];
+  const known = remembered.filter((k) => keys.includes(k));
+  const fresh = keys.filter((k) => !remembered.includes(k)).sort((a, b) => a.localeCompare(b));
+  return [...known, ...fresh];
+}
+
+function moveGroupBefore(fromKey, toKey, displayedKeys) {
+  if (fromKey === toKey) return;
+  const keys = [...displayedKeys];
+  const from = keys.indexOf(fromKey);
+  const to = keys.indexOf(toKey);
+  if (from === -1 || to === -1) return;
+  keys.splice(from, 1);
+  keys.splice(to, 0, fromKey);
+  currentSettings.groupOrder = keys;
+  window.nexo.updateSettings({ groupOrder: keys });
+  render();
+}
+
 async function refresh() {
   accounts = await window.nexo.list();
   for (const acc of accounts) {
@@ -69,8 +113,8 @@ function render() {
     groups.get(key).push(acc);
   }
 
-  const orderedKeys = [...groups.keys()].filter((k) => k !== '').sort((a, b) => a.localeCompare(b));
-  if (groups.has('')) orderedKeys.push('');
+  const namedKeys = orderGroupKeys([...groups.keys()].filter((k) => k !== ''));
+  const orderedKeys = groups.has('') ? [...namedKeys, ''] : namedKeys;
 
   for (const key of orderedKeys) {
     const section = document.createElement('div');
@@ -78,6 +122,34 @@ function render() {
 
     const heading = document.createElement('div');
     heading.className = 'group-heading';
+
+    // "Ungrouped" is a fallback bucket, not a real group — it always
+    // sorts last and dragging it around would have nothing meaningful
+    // to persist, so only named groups are draggable.
+    if (key !== '') {
+      heading.draggable = true;
+      heading.addEventListener('dragstart', (e) => {
+        draggedGroupKey = key;
+        heading.classList.add('dragging');
+        e.dataTransfer.effectAllowed = 'move';
+        e.stopPropagation();
+      });
+      heading.addEventListener('dragend', () => {
+        draggedGroupKey = null;
+        heading.classList.remove('dragging');
+      });
+      heading.addEventListener('dragover', (e) => {
+        if (!draggedGroupKey) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+      });
+      heading.addEventListener('drop', (e) => {
+        if (!draggedGroupKey) return;
+        e.preventDefault();
+        e.stopPropagation();
+        moveGroupBefore(draggedGroupKey, key, namedKeys);
+      });
+    }
 
     const collapseMark = document.createElement('span');
     collapseMark.className = 'group-collapse-mark';
@@ -138,6 +210,27 @@ function renderTile(acc) {
   tile.className = 'tile' + (selectedIds.has(acc.id) ? ' selected' : '');
   tile.dataset.state = state;
   tile.dataset.id = acc.id;
+  tile.draggable = true;
+
+  tile.addEventListener('dragstart', (e) => {
+    draggedAccountId = acc.id;
+    tile.classList.add('dragging');
+    e.dataTransfer.effectAllowed = 'move';
+  });
+  tile.addEventListener('dragend', () => {
+    draggedAccountId = null;
+    tile.classList.remove('dragging');
+  });
+  tile.addEventListener('dragover', (e) => {
+    if (!draggedAccountId) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+  });
+  tile.addEventListener('drop', (e) => {
+    if (!draggedAccountId || draggedAccountId === acc.id) return;
+    e.preventDefault();
+    moveAccountBefore(draggedAccountId, acc.id);
+  });
 
   const checkbox = document.createElement('input');
   checkbox.type = 'checkbox';
@@ -452,6 +545,37 @@ window.nexo.onAccountsChanged(() => {
   refresh();
 });
 
+// ---- shared modal behaviour: click the backdrop or press Escape to close ----
+
+const ALL_BACKDROPS = [
+  modalBackdrop,
+  removeBackdrop,
+  document.getElementById('settingsBackdrop'),
+  document.getElementById('historyBackdrop'),
+  document.getElementById('resourcesBackdrop')
+  // onboardingBackdrop is intentionally excluded — it's dismissed via
+  // its own Skip/Get started buttons, not a stray click or Escape.
+];
+
+function closeBackdrop(backdrop) {
+  // resourcesBackdrop also needs its polling interval stopped — closing
+  // it any other way than its own button would otherwise leak that timer.
+  if (backdrop.id === 'resourcesBackdrop') closeResourcesModal();
+  else backdrop.hidden = true;
+}
+
+for (const backdrop of ALL_BACKDROPS) {
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) closeBackdrop(backdrop);
+  });
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  const open = ALL_BACKDROPS.find((b) => !b.hidden);
+  if (open) closeBackdrop(open);
+});
+
 // ---- settings ----
 
 const settingsBackdrop = document.getElementById('settingsBackdrop');
@@ -460,20 +584,30 @@ const settingHotkey = document.getElementById('settingHotkey');
 const settingLaunchAtLogin = document.getElementById('settingLaunchAtLogin');
 const settingNotifications = document.getElementById('settingNotifications');
 const settingTheme = document.getElementById('settingTheme');
+const settingLayout = document.getElementById('settingLayout');
+const settingDefaultAutoRefresh = document.getElementById('settingDefaultAutoRefresh');
 
 function applyTheme(settings) {
-  if (settings && settings.theme) {
+  // Doubles as the app-wide settings cache (group drag-and-drop reads
+  // currentSettings.groupOrder) — every place settings arrive, dark or
+  // light, funnels through here so the cache never goes stale.
+  if (!settings) return;
+  currentSettings = settings;
+  if (settings.theme) {
     document.documentElement.dataset.theme = settings.theme;
   }
 }
 
 document.getElementById('settingsBtn').addEventListener('click', async () => {
   const settings = await window.nexo.getSettings();
+  applyTheme(settings);
   settingIdleTimeout.value = settings.idleTimeoutMinutes;
   settingHotkey.value = settings.hotkey;
   settingLaunchAtLogin.checked = settings.launchAtLogin;
   settingNotifications.checked = settings.notificationsEnabled;
   settingTheme.value = settings.theme;
+  settingLayout.value = settings.layoutMode || 'tabs';
+  settingDefaultAutoRefresh.value = String(settings.defaultAutoRefreshMinutes || 0);
   settingsBackdrop.hidden = false;
 });
 
@@ -487,7 +621,9 @@ document.getElementById('settingsSave').addEventListener('click', async () => {
     hotkey: settingHotkey.value.trim(),
     launchAtLogin: settingLaunchAtLogin.checked,
     notificationsEnabled: settingNotifications.checked,
-    theme: settingTheme.value
+    theme: settingTheme.value,
+    layoutMode: settingLayout.value,
+    defaultAutoRefreshMinutes: Math.max(0, parseInt(settingDefaultAutoRefresh.value, 10) || 0)
   });
   applyTheme(updated);
   settingsBackdrop.hidden = true;
@@ -611,11 +747,13 @@ document.getElementById('resourcesBtn').addEventListener('click', async () => {
   resourcesInterval = setInterval(refreshResources, 3000);
 });
 
-document.getElementById('resourcesCloseBtn').addEventListener('click', () => {
+function closeResourcesModal() {
   resourcesBackdrop.hidden = true;
   clearInterval(resourcesInterval);
   resourcesInterval = null;
-});
+}
+
+document.getElementById('resourcesCloseBtn').addEventListener('click', closeResourcesModal);
 
 // ---- onboarding ----
 

@@ -8,6 +8,7 @@ function render(tabList) {
   currentTabList = tabList;
   tabsEl.innerHTML = '';
   emptyState.hidden = tabList.length > 0;
+  updateMuteAllBtn(tabList);
 
   for (const tab of tabList) {
     const el = document.createElement('div');
@@ -121,6 +122,25 @@ document.getElementById('newTabBtn').addEventListener('click', () => {
   window.nexoTabs.openDashboard();
 });
 
+// ---- mute all ----
+
+const muteAllBtn = document.getElementById('muteAllBtn');
+
+function updateMuteAllBtn(tabList) {
+  muteAllBtn.hidden = tabList.length === 0;
+  const allMuted = tabList.length > 0 && tabList.every((t) => t.muted);
+  muteAllBtn.textContent = allMuted ? '🔇' : '🔊';
+  muteAllBtn.classList.toggle('all-muted', allMuted);
+  const label = allMuted ? 'Unmute all tabs' : 'Mute all tabs';
+  muteAllBtn.title = label;
+  muteAllBtn.setAttribute('aria-label', label);
+}
+
+muteAllBtn.addEventListener('click', () => {
+  const allMuted = currentTabList.length > 0 && currentTabList.every((t) => t.muted);
+  window.nexoTabs.muteAll(!allMuted);
+});
+
 window.nexoTabs.onTabsUpdated((tabList) => render(tabList));
 
 window.nexoTabs.list().then(render);
@@ -143,7 +163,22 @@ function applyAddressState(state) {
   backBtn.disabled = !state.canGoBack;
   forwardBtn.disabled = !state.canGoForward;
   autoRefreshSelect.value = String(state.autoRefreshMinutes || 0);
+  applyZoomState(state.zoomFactor || 1);
 }
+
+// ---- zoom indicator ----
+
+const zoomIndicator = document.getElementById('zoomIndicator');
+
+function applyZoomState(factor) {
+  const pct = Math.round(factor * 100);
+  zoomIndicator.hidden = pct === 100;
+  zoomIndicator.textContent = pct + '%';
+}
+
+zoomIndicator.addEventListener('click', () => {
+  window.nexoTabs.setZoom(1);
+});
 
 urlInput.addEventListener('focus', () => { urlInputFocused = true; });
 urlInput.addEventListener('blur', () => { urlInputFocused = false; });
@@ -174,6 +209,7 @@ const findCount = document.getElementById('findCount');
 
 function openFindBar() {
   findBar.hidden = false;
+  window.nexoTabs.setFindBarVisible(true);
   findInput.focus();
   findInput.select();
 }
@@ -182,6 +218,7 @@ function closeFindBar() {
   findBar.hidden = true;
   findCount.textContent = '';
   window.nexoTabs.stopFind();
+  window.nexoTabs.setFindBarVisible(false);
 }
 
 findInput.addEventListener('input', () => {

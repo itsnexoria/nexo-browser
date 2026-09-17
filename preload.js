@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('nexo', {
   openMany: (ids) => ipcRenderer.invoke('accounts:openMany', ids),
   pause: (id) => ipcRenderer.invoke('accounts:pause', id),
   getState: (id) => ipcRenderer.invoke('accounts:getState', id),
+  reorderAccounts: (orderedIds) => ipcRenderer.invoke('accounts:reorder', orderedIds),
   exportAccounts: () => ipcRenderer.invoke('accounts:export'),
   importAccounts: () => ipcRenderer.invoke('accounts:import'),
   fullBackup: () => ipcRenderer.invoke('accounts:fullBackup'),
