@@ -1,0 +1,26 @@
+<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline'; img-src 'self' https: http: data: file:">
+<style>
+:root{color-scheme:light dark;--p:#7c6cf0}*{box-sizing:border-box;margin:0;padding:0}html,body{height:100%;background:transparent;overflow:hidden;user-select:none;font:13px "Segoe UI",system-ui,sans-serif;color:light-dark(#1d1b26,#eeecf6)}
+#m{position:absolute;width:248px;max-height:calc(100% - 16px);overflow:auto;padding:6px;border-radius:14px;background:light-dark(#fff,#262530);border:1px solid #8884;box-shadow:0 12px 36px #0007;animation:in .12s ease-out}@keyframes in{from{opacity:0;transform:translateY(-6px) scale(.97)}}
+button{display:flex;align-items:center;gap:10px;width:100%;height:34px;padding:0 10px;border:0;border-radius:8px;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer;outline:0}button:hover,button:focus-visible{background:color-mix(in srgb,var(--p) 28%,transparent)}button:disabled{opacity:.35;pointer-events:none}
+span{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}b{color:var(--p)}i{width:20px;height:20px;border-radius:50%;display:grid;place-items:center;font-style:normal;font-size:10px;font-weight:700;color:#fff}hr{border:0;border-top:1px solid #8883;margin:5px 4px}.sub{padding-left:14px}
+#m.center{width:340px;padding:14px}p{padding:6px 10px 14px;line-height:1.5}.center button{justify-content:center}.center span{flex:none}::-webkit-scrollbar{width:8px}::-webkit-scrollbar-thumb{background:#8886;border-radius:8px}
+</style>
+<div id="m"></div>
+<script>
+const m=document.getElementById('m');let pos;
+const el=(t,p={})=>Object.assign(document.createElement(t),p);
+const place=()=>{if(pos.center){m.style.left=(innerWidth-m.offsetWidth)/2+'px';m.style.top=innerHeight/4+'px';return}m.style.left=Math.max(8,Math.min(pos.x,innerWidth-256))+'px';m.style.top=Math.max(8,Math.min(pos.y,innerHeight-m.offsetHeight-8))+'px'};
+function rows(items,box){for(const it of items){
+ if(it.type==='text'){box.append(el('p',{textContent:it.label}));continue}
+ if(it.type==='separator'){box.append(el('hr'));continue}
+ const b=el('button',{disabled:it.enabled===false});
+ if(it.dot){const d=el('i',{textContent:it.label[0].toUpperCase()});d.style.background=it.dot;b.append(d)}
+ b.append(el('span',{textContent:it.label}));box.append(b);
+ if(it.checked)b.append(el('b',{textContent:'✓'}));
+ if(it.submenu){const s=el('div',{className:'sub',hidden:true}),a=el('b',{textContent:'›'});b.append(a);box.append(s);rows(it.submenu,s);b.onclick=()=>{s.hidden=!s.hidden;a.textContent=s.hidden?'›':'⌄';place()}}
+ else b.onclick=()=>nexo.pick(it.id)}}
+nexo.on('menu',d=>{pos=d;m.className=d.center?'center':'';document.body.style.background=d.center?'#0007':'';document.documentElement.style.setProperty('--p',d.accent);m.replaceChildren();rows(d.items,m);place()});
+onmousedown=e=>{if(!m.contains(e.target))nexo.pick()};oncontextmenu=e=>e.preventDefault();
+onkeydown=e=>{if(e.key==='Escape')nexo.pick();if(/Arrow(Up|Down)/.test(e.key)){e.preventDefault();const all=[...m.querySelectorAll('button:enabled')].filter(b=>b.offsetParent),i=all.indexOf(document.activeElement);all[(i+(e.key==='ArrowDown'?1:i<0?0:-1)+all.length)%all.length]?.focus()}};
+</script>

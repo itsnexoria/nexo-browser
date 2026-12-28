@@ -1,1643 +1,348 @@
-const { app, BrowserWindow, WebContentsView, ipcMain, session, Tray, Menu, dialog, nativeImage, globalShortcut, Notification } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, session, Menu, dialog, shell, Tray, nativeImage, globalShortcut, screen, nativeTheme } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const { pathToFileURL } = require('url');
 const AccountStore = require('./accountStore');
-const SessionStore = require('./sessionStore');
-const SettingsStore = require('./settingsStore');
 const HistoryStore = require('./historyStore');
 
-// electron-updater is an optional dependency until "npm install" has been
-// re-run after pulling this change — guard so a stale node_modules doesn't
-// crash the whole app, it just means auto-update silently does nothing.
-let autoUpdater = null;
-try {
-  ({ autoUpdater } = require('electron-updater'));
-} catch (err) {
-  autoUpdater = null;
-}
+let tray, quitting, win, accounts, history, state, active, inset = 0, split = null, seq = 0;
+const tabs = new Map(), closed = [], wired = new Set();
+const BLOCK = /(^|\.)(doubleclick\.net|googlesyndication\.com|googleadservices\.com|google-analytics\.com|adnxs\.com|taboola\.com|outbrain\.com|criteo\.com|scorecardresearch\.com|hotjar\.com|amazon-adsystem\.com)$/;
+const ENGINES = { Google: 'https://www.google.com/search?q=', DuckDuckGo: 'https://duckduckgo.com/?q=', Brave: 'https://search.brave.com/search?q=', Bing: 'https://www.bing.com/search?q=' };
+const file = () => path.join(app.getPath('userData'), 'state.json');
+const load = () => { try { return JSON.parse(fs.readFileSync(file(), 'utf8')); } catch { return {}; } };
+const save = () => {
+  state.tabs = [...tabs.values()].map(t => ({ url: t.url, title: t.title, acc: t.acc, pinned: t.pinned, muted: t.muted, every: t.every, page: t.page }));
+  fs.writeFileSync(file() + '.tmp', JSON.stringify(state));
+  fs.renameSync(file() + '.tmp', file());
+};
+const toURL = s => {
+  s = s.trim();
+  if (/^https?:\/\//i.test(s)) return s;
+  if (/^(localhost(:\d+)?|[^\s/]+\.[a-z]{2,})(\/\S*)?$/i.test(s)) return 'https://' + s;
+  return (ENGINES[state.engine] || ENGINES.Google) + encodeURIComponent(s);
+};
 
-let store;
-let sessionStore;
-let settingsStore;
-let historyStore;
-let launcherWindow = null; // the account-management dashboard
-let browserWindow = null;  // the single tabbed browser (holds every open account as a tab)
-let tray = null;
-let isQuitting = false;
-let currentHotkey = null; // whichever accelerator is actually registered right now
-
-const LAUNCHER_WIDTH = 980;
-const LAUNCHER_HEIGHT = 680;
-const BROWSER_WIDTH = 1280;
-const BROWSER_HEIGHT = 840;
-const TAB_BAR_HEIGHT = 44;
-const ADDRESS_BAR_HEIGHT = 40;
-const CHROME_HEIGHT = TAB_BAR_HEIGHT + ADDRESS_BAR_HEIGHT;
-
-// "sidebar" layout mode: one thin top bar (title/nav/url) plus a left
-// column listing accounts instead of a horizontal tab strip. Same tabs
-// Map, same WebContentsViews — only the chrome window's own HTML/preload
-// and the offsets fed into layoutActiveView() differ.
-const SIDEBAR_TOPBAR_HEIGHT = 40;
-const SIDEBAR_WIDTH = 220;
-
-// How long a tab can be unresponsive before Nexo Browser reloads it for you.
-const UNRESPONSIVE_RELOAD_MS = 20 * 1000;
-const IDLE_CHECK_INTERVAL_MS = 60 * 1000;
-
-// The find bar lives in the chrome window's own HTML, underneath the
-// active tab's WebContentsView (a real, always-on-top native layer) —
-// so unless we grow the view's top offset while it's open, the find bar
-// renders but is fully covered and invisible. Renderer tells us via
-// tabs:setFindBarVisible whenever it shows/hides the bar.
-const FIND_BAR_HEIGHT = 40;
-let findBarVisible = false;
-
-const APP_ICON = path.join(__dirname, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon-512.png');
-const TRAY_ICON = path.join(__dirname, 'assets', 'tray-icon.png');
-const OVERLAY_ICON = path.join(__dirname, 'assets', 'overlay-dot.png');
-
-// id -> { view, account, state, thumbInterval, hasActivity, unreadCount,
-//         lastTitle, faviconUrl, isAudible, userMuted, unresponsiveSince,
-//         notified, autoRefreshTimer }
-// account id -> { win, view, account, thumbInterval } for tabs popped out
-// into their own standalone window (still isolated by partition, just
-// displayed outside the shared tab strip)
-const detachedWindows = new Map();
-
-const tabs = new Map();
-// insertion order, so "reopen last session" and "close -> activate next" have something to work with
-let tabOrder = [];
-let activeTabId = null;
-
-// account ids of recently closed tabs, most-recent last — Ctrl+Shift+T
-// pops from here (skipping any account that got deleted since)
-const closedTabsStack = [];
-const CLOSED_STACK_LIMIT = 15;
-
-// webContents.id -> account id, so activity/title events (which only give
-// us the sender) can be traced back to the right tab
-const webContentsIdToTabId = new Map();
-// account id -> timestamp of last detected input, for idle auto-pause
-const lastActivity = new Map();
-
-// ---------------------------------------------------------------------
-// Launcher (dashboard) window
-// ---------------------------------------------------------------------
-
-function createLauncherWindow(startHidden = false) {
-  launcherWindow = new BrowserWindow({
-    width: LAUNCHER_WIDTH,
-    height: LAUNCHER_HEIGHT,
-    minWidth: 720,
-    minHeight: 480,
-    title: 'Nexo Browser',
-    backgroundColor: '#12141a',
-    icon: APP_ICON,
-    show: !startHidden,
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false
-    }
-  });
-
-  launcherWindow.loadFile(path.join(__dirname, 'src', 'launcher.html'));
-
-  // Lives in the tray once it exists — closing just tucks it away.
-  launcherWindow.on('close', (e) => {
-    if (isQuitting) return;
-    e.preventDefault();
-    launcherWindow.hide();
-  });
-
-  launcherWindow.on('closed', () => {
-    launcherWindow = null;
+function push() {
+  if (!win || win.isDestroyed()) return;
+  const t = tabs.get(active);
+  win.webContents.send('state', {
+    active, split, win: process.platform === 'win32', linux: process.platform === 'linux', side: state.side, shield: state.shield, bookmarks: state.bookmarks,
+    accounts: accounts.list(), google, ui: { ...LOOK, ...state.ui }, sites: state.sites || SITES, widgets: state.widgets || [{ type: 'todo' }, { type: 'notes' }],
+    prefs: { engine: state.engine || 'Google', tray: !!state.tray, sleep: state.sleep ?? 15, startup: app.getLoginItemSettings().openAtLogin, version: app.getVersion() },
+    tabs: [...tabs.values()].map(({ view, ...x }) => x),
+    nav: t?.view ? { back: t.view.webContents.canGoBack(), fwd: t.view.webContents.canGoForward() } : {}
   });
 }
 
-function showLauncherWindow() {
-  if (launcherWindow && !launcherWindow.isDestroyed()) {
-    launcherWindow.show();
-    launcherWindow.focus();
-  } else {
-    createLauncherWindow();
+const google = {};
+const LOOK = { theme: 'system', accent: '', font: 'system', bg: 'aurora', color: '#202030', image: '', dim: 35, tile: 108, radius: 20, clock: true, h12: false, search: true, sites: true, recent: true, widgets: true, greeting: '' };
+const SITES = [['Google', 'google.com'], ['YouTube', 'youtube.com'], ['Gmail', 'mail.google.com'], ['GitHub', 'github.com'], ['Reddit', 'reddit.com'], ['Mastodon', 'mastodon.social']].map(([title, url]) => ({ title, url }));
+async function checkGoogle() {
+  for (const a of accounts.list()) {
+    const found = await session.fromPartition(a.partition).cookies.get({ name: 'SID' });
+    google[a.id] = { in: found.some(c => /google\./.test(c.domain)), email: state.emails?.[a.id] };
   }
+  push();
 }
-
-function sendToLauncher(channel, payload) {
-  if (launcherWindow && !launcherWindow.isDestroyed()) {
-    launcherWindow.webContents.send(channel, payload);
-  }
+function openSettings() {
+  const t = [...tabs.values()].find(x => x.page === 'settings');
+  if (t) { active = t.id; layout(); } else open('', undefined, true, { page: 'settings', title: 'Settings' });
+  checkGoogle();
 }
-
-function broadcastAccountState(id, state) {
-  sendToLauncher('account-state-changed', { id, state });
-  refreshTrayMenu();
+async function removeProfile(acc) {
+  const r = await ask(`Delete “${acc.name}” and sign it out? This can’t be undone.`, 'Delete', 'Cancel');
+  if (r.response !== 1 || accounts.list().length < 2) return;
+  const other = accounts.list().find(a => a.id !== acc.id).id;
+  const doomed = [...tabs.values()].filter(t => t.acc === acc.id);
+  if (doomed.length === tabs.size) open('', other);
+  doomed.forEach(t => close(t.id));
+  await session.fromPartition(acc.partition).clearStorageData();
+  history.clear(acc.id); accounts.remove(acc.id); push(); save();
 }
+const signIn = id => open('https://accounts.google.com/', id);
+const reloadProfile = id => tabs.forEach(t => t.acc === id && t.view?.webContents.reload());
 
-function broadcastActivity(id) {
-  const entry = tabs.get(id);
-  sendToLauncher('account-activity-changed', {
-    id,
-    hasActivity: entry ? entry.hasActivity : false,
-    unreadCount: entry ? entry.unreadCount : 0
+function layout() {
+  dismiss?.(); dismiss = null;
+  const [w, h] = win.getContentSize();
+  const x = state.side ? 232 : 0, y = (state.side ? 52 : 92) + inset;
+  const shown = [active, split].filter((id, i, a) => tabs.get(id)?.url && !tabs.get(id).error && a.indexOf(id) === i);
+  for (const v of [...win.contentView.children]) win.contentView.removeChildView(v);
+  shown.forEach((id, i) => {
+    const t = tabs.get(id);
+    wake(t);
+    const each = Math.floor((w - x) / shown.length);
+    t.view.setBounds({ x: x + i * each, y, width: each, height: Math.max(0, h - y) });
+    win.contentView.addChildView(t.view);
   });
-  sendTabsToChrome();
-  updateOverlayIcon();
+  push();
 }
 
-function broadcastFavicon(id) {
-  const entry = tabs.get(id);
-  sendToLauncher('account-favicon-updated', { id, faviconUrl: entry ? entry.faviconUrl : null });
-  sendTabsToChrome();
-}
-
-// ---------------------------------------------------------------------
-// Browser window (tab strip chrome + one WebContentsView per open tab)
-// ---------------------------------------------------------------------
-
-function currentLayoutMode() {
-  return settingsStore.get().layoutMode === 'sidebar' ? 'sidebar' : 'tabs';
-}
-
-function createBrowserWindow() {
-  browserWindow = new BrowserWindow({
-    width: BROWSER_WIDTH,
-    height: BROWSER_HEIGHT,
-    minWidth: 640,
-    minHeight: 420,
-    title: 'Nexo Browser',
-    backgroundColor: '#0b0c10',
-    icon: APP_ICON,
-    show: false,
-    webPreferences: {
-      // Same bridge (window.nexoTabs) for both chromes — sidebar.html
-      // uses the identical tabs:* / settings:* IPC surface as browser.html.
-      preload: path.join(__dirname, 'src', 'browserChromePreload.js'),
-      contextIsolation: true,
-      nodeIntegration: false
-    }
+function wireSession(partition) {
+  const s = session.fromPartition(partition);
+  if (wired.has(partition)) return;
+  wired.add(partition);
+  s.setUserAgent(s.getUserAgent().replace(/ (Electron|nexo-browser|NexoBrowser|Nexo Browser)\/\S+/gi, ''));
+  s.webRequest.onBeforeRequest((d, cb) => cb({ cancel: state.shield && d.resourceType !== 'mainFrame' && BLOCK.test(new URL(d.url).hostname) }));
+  s.setPermissionRequestHandler(async (wc, perm, cb, d) => {
+    if (['fullscreen', 'clipboard-sanitized-write'].includes(perm)) return cb(true);
+    const r = await ask(`${new URL(d.requestingUrl).hostname} wants: ${perm}`, 'Allow', 'Block');
+    cb(r.response === 1);
   });
-
-  const chromeFile = currentLayoutMode() === 'sidebar' ? 'sidebar.html' : 'browser.html';
-  browserWindow.loadFile(path.join(__dirname, 'src', chromeFile));
-  browserWindow.webContents.on('before-input-event', handleShortcutInput);
-
-  browserWindow.on('resize', layoutActiveView);
-  browserWindow.on('show', () => {
-    saveSession();
-    if (activeTabId) {
-      const entry = tabs.get(activeTabId);
-      if (entry) {
-        entry.state = 'active';
-        try { entry.view.webContents.setAudioMuted(entry.userMuted); } catch (err) { /* best-effort */ }
-        broadcastAccountState(activeTabId, 'active');
-        startThumbnailLoop(activeTabId);
-      }
-    }
-  });
-  browserWindow.on('hide', saveSession);
-
-  // Minimize / close both pause everything at once rather than tearing
-  // any tab's session down — the whole point of one shared window.
-  browserWindow.on('minimize', (e) => {
-    e.preventDefault();
-    hideBrowserWindow();
-  });
-
-  browserWindow.on('close', (e) => {
-    if (isQuitting) return;
-    e.preventDefault();
-    hideBrowserWindow();
-  });
-
-  browserWindow.on('closed', () => {
-    browserWindow = null;
-  });
-
-  return browserWindow;
-}
-
-function ensureBrowserWindow() {
-  if (!browserWindow || browserWindow.isDestroyed()) {
-    createBrowserWindow();
-  }
-  return browserWindow;
-}
-
-function hideBrowserWindow() {
-  if (!browserWindow || browserWindow.isDestroyed()) return;
-  browserWindow.hide();
-  // Nothing is on screen now, so nothing needs to keep repainting —
-  // this is where the actual resource saving happens.
-  if (activeTabId) {
-    stopThumbnailLoop(activeTabId);
-    const entry = tabs.get(activeTabId);
-    if (entry) {
-      entry.state = 'paused';
-      try { entry.view.webContents.setAudioMuted(true); } catch (err) { /* best-effort */ }
-      broadcastAccountState(activeTabId, 'paused');
-    }
-  }
-}
-
-function displayOrderedTabs() {
-  const list = tabOrder.map((id) => tabs.get(id)).filter(Boolean);
-  // pinned tabs shown first, otherwise original open order
-  return list.sort((a, b) => (b.account.pinned ? 1 : 0) - (a.account.pinned ? 1 : 0));
-}
-
-function sendTabsToChrome() {
-  if (!browserWindow || browserWindow.isDestroyed()) return;
-  const list = displayOrderedTabs().map((entry) => ({
-    id: entry.account.id,
-    name: entry.account.name,
-    color: entry.account.color,
-    pinned: !!entry.account.pinned,
-    faviconUrl: entry.faviconUrl,
-    active: entry.account.id === activeTabId,
-    hasActivity: entry.hasActivity,
-    unreadCount: entry.unreadCount,
-    audible: entry.isAudible,
-    muted: entry.userMuted
-  }));
-  browserWindow.webContents.send('tabs-updated', list);
-}
-
-function sendToBrowserChrome(channel, payload) {
-  if (browserWindow && !browserWindow.isDestroyed()) {
-    browserWindow.webContents.send(channel, payload);
-  }
-}
-
-function pushAddressBarState() {
-  if (!activeTabId) return;
-  const entry = tabs.get(activeTabId);
-  if (!entry) return;
-  const wc = entry.view.webContents;
-  sendToBrowserChrome('address-updated', {
-    id: activeTabId,
-    url: wc.getURL(),
-    canGoBack: wc.canGoBack(),
-    canGoForward: wc.canGoForward(),
-    zoomFactor: entry.account.zoomFactor || 1,
-    autoRefreshMinutes: entry.account.autoRefreshMinutes || 0
+  s.on('will-download', (e, item) => {
+    item.on('updated', () => win.setProgressBar(item.getReceivedBytes() / (item.getTotalBytes() || 1)));
+    item.once('done', (e2, st) => { win.setProgressBar(-1); if (st === 'completed') shell.showItemInFolder(item.getSavePath()); });
   });
 }
 
-function layoutActiveView() {
-  if (!browserWindow || browserWindow.isDestroyed() || !activeTabId) return;
-  const entry = tabs.get(activeTabId);
-  if (!entry) return;
-  const { width, height } = browserWindow.getContentBounds();
-  const findExtra = findBarVisible ? FIND_BAR_HEIGHT : 0;
-
-  if (currentLayoutMode() === 'sidebar') {
-    const topOffset = SIDEBAR_TOPBAR_HEIGHT + findExtra;
-    entry.view.setBounds({
-      x: SIDEBAR_WIDTH,
-      y: topOffset,
-      width: Math.max(0, width - SIDEBAR_WIDTH),
-      height: Math.max(0, height - topOffset)
-    });
-    return;
-  }
-
-  const topOffset = CHROME_HEIGHT + findExtra;
-  entry.view.setBounds({
-    x: 0,
-    y: topOffset,
-    width,
-    height: Math.max(0, height - topOffset)
+function wake(t) {
+  t.used = Date.now();
+  if (t.view) return;
+  const acc = accounts.get(t.acc);
+  wireSession(acc.partition);
+  t.view = new WebContentsView({ webPreferences: { partition: acc.partition, sandbox: true } });
+  t.view.setBackgroundColor('#ffffff');
+  t.asleep = false;
+  const wc = t.view.webContents;
+  const sync = () => {
+    t.url = wc.getURL() || t.url; t.title = wc.getTitle() || t.url; t.loading = wc.isLoading();
+    push();
+  };
+  for (const ev of ['did-start-loading', 'did-stop-loading', 'did-navigate', 'did-navigate-in-page', 'page-title-updated']) wc.on(ev, sync);
+  wc.on('did-stop-loading', () => { history.record(t.acc, t.url, t.title);
+    const mail = /^https:\/\/mail\.google\.com\//.test(t.url) && t.title.match(/[\w.+-]+@[\w-]+\.[\w.]+/);
+    if (mail) (state.emails ||= {})[t.acc] = mail[0];
+    save(); if (/google\./.test(t.url)) checkGoogle(); });
+  wc.on('page-favicon-updated', (e, icons) => { t.icon = icons[0]; push(); });
+  wc.on('audio-state-changed', e => { t.audio = e.audible; push(); });
+  wc.setWindowOpenHandler(({ url, disposition }) => {
+    if (disposition === 'new-window') return { action: 'allow' };
+    if (/^https?:/.test(url)) open(url, t.acc, disposition !== 'background-tab');
+    return { action: 'deny' };
   });
+  wc.setAudioMuted(!!t.muted);
+  wc.on('did-start-loading', () => { if (t.error) { delete t.error; layout(); } });
+  wc.on('did-fail-load', (e, code, description, url, isMainFrame) => { if (isMainFrame && code !== -3) { t.error = description; t.url = url; layout(); } });
+  wc.on('render-process-gone', () => setTimeout(() => !wc.isDestroyed() && wc.reload(), 1000));
+  wc.loadURL(t.url).catch(() => {});
 }
 
-// Swaps the browser chrome window for the other layout without touching
-// any open tab's WebContentsView (those live in `tabs`, independent of
-// which window they're attached to) — the active one just gets detached
-// and reattached into the freshly created window.
-function applyLayoutMode() {
-  const hadWindow = browserWindow && !browserWindow.isDestroyed();
-  const wasVisible = hadWindow && browserWindow.isVisible();
-  const prevActiveId = activeTabId;
-
-  if (hadWindow) {
-    if (activeTabId) {
-      const entry = tabs.get(activeTabId);
-      if (entry && entry.view) {
-        try { browserWindow.contentView.removeChildView(entry.view); } catch (err) { /* best-effort */ }
-      }
-      stopThumbnailLoop(activeTabId);
-    }
-    // Remove listeners first: 'close' would otherwise try to hide-not-close
-    // this window, and 'closed' firing after we've already assigned the
-    // *new* window below would wipe out that reference instead of this one.
-    browserWindow.removeAllListeners('close');
-    browserWindow.removeAllListeners('closed');
-    browserWindow.destroy();
-    browserWindow = null;
-    findBarVisible = false; // fresh chrome window starts with the find bar closed
-  }
-
-  if (prevActiveId) {
-    activeTabId = null;
-    createBrowserWindow();
-    activateTab(prevActiveId, { show: wasVisible });
-  } else if (wasVisible) {
-    ensureBrowserWindow();
-    browserWindow.show();
-  }
+function open(url = '', acc = tabs.get(active)?.acc || accounts.list()[0].id, focus = true, extra = {}) {
+  const id = ++seq;
+  tabs.set(id, { id, url, acc, title: url || 'New tab', used: Date.now(), ...extra });
+  if (focus) active = id; else wake(tabs.get(id));
+  layout(); save();
 }
 
-async function captureThumbnail(id) {
-  const entry = tabs.get(id) || detachedWindows.get(id);
-  if (!entry || !entry.view) return;
-  try {
-    const image = await entry.view.webContents.capturePage();
-    sendToLauncher('account-thumbnail-updated', { id, dataUrl: image.toDataURL() });
-  } catch (err) {
-    // transient (e.g. mid-navigation) — safe to ignore
+function sleep(t) {
+  if (!t.view || t.id === active || t.id === split) return;
+  win.contentView.removeChildView(t.view); t.view.webContents.close();
+  t.view = null; t.asleep = true; t.loading = t.audio = false; push();
+}
+const show = () => { win.show(); win.focus(); };
+let menuView, menuReady, clicks = [], dismiss;
+const ask = (message, yes, no = 'Cancel') => new Promise(res => popup([{ type: 'text', label: message }, { label: no, click: () => res({ response: 0 }) }, { label: yes, click: () => res({ response: 1 }) }], true, () => res({ response: 0 })));
+async function popup(items, center, onDismiss) {
+  if (!menuView) {
+    menuView = new WebContentsView({ webPreferences: { preload: path.join(__dirname, 'preload.js') } });
+    menuView.setBackgroundColor('#00000000');
+    menuReady = menuView.webContents.loadFile('src/menu.html');
   }
+  await menuReady;
+  dismiss?.();
+  dismiss = onDismiss;
+  clicks = [];
+  const plain = list => list.filter(i => i.visible !== false).map(({ click, submenu, ...i }) => ({ ...i, submenu: submenu && plain(submenu), id: click ? clicks.push(() => click({ checked: !i.checked })) - 1 : undefined }));
+  const c = screen.getCursorScreenPoint(), b = win.getContentBounds(), [width, height] = win.getContentSize();
+  menuView.setBounds({ x: 0, y: 0, width, height });
+  win.contentView.addChildView(menuView);
+  menuView.webContents.send('menu', { center, items: plain(items), x: c.x - b.x, y: c.y - b.y, accent: accounts.get(tabs.get(active).acc).color });
+  menuView.webContents.focus();
 }
 
-function startThumbnailLoop(id) {
-  stopThumbnailLoop(id);
-  const entry = tabs.get(id);
-  if (!entry) return;
-  entry.thumbInterval = setInterval(() => captureThumbnail(id), 4000);
-}
-
-function stopThumbnailLoop(id) {
-  const entry = tabs.get(id);
-  if (entry && entry.thumbInterval) {
-    clearInterval(entry.thumbInterval);
-    entry.thumbInterval = null;
-  }
-}
-
-// A background tab's title changing is the best generic "something
-// happened" signal we get without reading page content. If it looks like
-// a "(3) Inbox" style unread count, surface the number; otherwise just a
-// plain activity dot. Only tracked for tabs that AREN'T the active one —
-// the whole point is to tell you what happened while you were elsewhere.
-function handleTitleUpdate(id, title) {
-  const entry = tabs.get(id);
-  if (!entry) return;
-
-  if (id === activeTabId) {
-    entry.lastTitle = title;
-    entry.notified = false; // seen it — next time it goes quiet-then-loud, notify again
-    return;
-  }
-
-  const wasQuiet = !entry.hasActivity;
-  const match = /^\(\s*(\d+)\s*\)/.exec(title);
-  if (match) {
-    entry.unreadCount = parseInt(match[1], 10);
-    entry.hasActivity = true;
-  } else if (entry.lastTitle !== null && entry.lastTitle !== title) {
-    entry.hasActivity = true;
-  }
-  entry.lastTitle = title;
-
-  if (entry.hasActivity && wasQuiet && !entry.notified) {
-    entry.notified = true;
-    maybeNotify(entry.account, title);
-  }
-
-  broadcastActivity(id);
-}
-
-function clearActivity(id) {
-  const entry = tabs.get(id);
-  if (!entry) return;
-  entry.hasActivity = false;
-  entry.unreadCount = 0;
-  entry.notified = false;
-  broadcastActivity(id);
-}
-
-function updateOverlayIcon() {
-  if (!browserWindow || browserWindow.isDestroyed()) return;
-  const anyActivity = [...tabs.values()].some((e) => e.hasActivity || e.unreadCount > 0);
-  try {
-    if (anyActivity) {
-      browserWindow.setOverlayIcon(nativeImage.createFromPath(OVERLAY_ICON), 'Unread activity');
-    } else {
-      browserWindow.setOverlayIcon(null, '');
-    }
-  } catch (err) {
-    // setOverlayIcon is Windows-only; harmless no-op elsewhere
-  }
-}
-
-// Strips characters that are unsafe in a folder name on Windows/macOS/
-// Linux, so an account named "Client: Acme / Support" doesn't break
-// mkdir. Falls back to the account id if the name sanitizes to nothing.
-function safeFolderName(name) {
-  const cleaned = String(name || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
-  return cleaned || 'account';
-}
-
-// Opens (creating if needed) an account as a tab. Everything else that
-// was active gets detached when a new tab is activated — a WebContentsView
-// that isn't attached to a window does no painting and gets backgrounded
-// by Chromium, which is exactly the "paused" state we want for every tab
-// that isn't the one currently on screen.
-// Actually creates the WebContentsView and wires up all its listeners for
-// an entry that already exists in `tabs` (metadata-only until now). Kept
-// separate from openAccountTab so a tab can sit in the strip as a known,
-// not-yet-loaded placeholder — this is what makes restoring last session's
-// 15 tabs cost nothing until you actually click on each one.
-function materializeTabView(entry) {
-  const account = entry.account;
-
-  // Every account has its own partition/session, so permissions need to be
-  // scoped per-account too — the whole point of a multi-account browser is
-  // that one login shouldn't leak into another, and that includes a stray
-  // "Allow" on a camera/mic/location prompt. There's no UI here for a user
-  // to pick per-account exceptions, so the policy is a flat default:
-  // camera, microphone, and geolocation are denied outright; notifications
-  // and clipboard access are allowed since enough real webmail/chat
-  // accounts depend on them that blanket-denying would break normal use.
-  const acctSession = session.fromPartition(account.partition);
-  acctSession.setPermissionRequestHandler((_wc, permission, callback) => {
-    const allowed = permission === 'notifications' || permission === 'clipboard-sanitized-write' || permission === 'clipboard-read';
-    callback(allowed);
-  });
-
-  // Downloads land in a per-account subfolder instead of Electron's
-  // default (dumping every account straight into the shared Downloads
-  // folder, where two accounts fetching "invoice.pdf" would collide).
-  // Only wire this once per partition/session, not once per materialize —
-  // otherwise reopening the same account repeatedly would stack up
-  // duplicate listeners and notify twice per download.
-  if (!acctSession.__nexoDownloadHandlerAttached) {
-    acctSession.__nexoDownloadHandlerAttached = true;
-    acctSession.on('will-download', (_event, item) => {
-      const folder = path.join(app.getPath('downloads'), 'Nexo Browser', safeFolderName(account.name));
-      try {
-        fs.mkdirSync(folder, { recursive: true });
-        item.setSavePath(path.join(folder, item.getFilename()));
-      } catch (err) {
-        // best-effort — falls back to Electron's default prompt/location
-      }
-      item.once('done', (_e, state) => {
-        if (state === 'completed') maybeNotify(account, `Downloaded ${item.getFilename()}`);
-      });
-    });
-  }
-
-  const view = new WebContentsView({
-    webPreferences: {
-      partition: account.partition,
-      backgroundThrottling: true,
-      contextIsolation: true,
-      sandbox: true,
-      preload: path.join(__dirname, 'src', 'tabActivityPreload.js')
-    }
-  });
-  try {
-    view.setBackgroundColor('#0b0c10');
-  } catch (err) {
-    // older Electron without setBackgroundColor on WebContentsView — harmless to skip
-  }
-  view.webContents.loadURL(account.startUrl);
-  view.webContents.on('did-finish-load', () => {
-    captureThumbnail(account.id);
-    try { view.webContents.setZoomFactor(account.zoomFactor || 1); } catch (err) { /* best-effort */ }
-  });
-  view.webContents.on('page-title-updated', (_e, title) => handleTitleUpdate(account.id, title));
-  view.webContents.on('did-navigate', (_e, url) => {
-    historyStore.record(account.id, url, view.webContents.getTitle());
-    if (account.id === activeTabId) pushAddressBarState();
-  });
-  view.webContents.on('did-navigate-in-page', (_e, url) => {
-    if (!url) return;
-    historyStore.record(account.id, url, view.webContents.getTitle());
-    if (account.id === activeTabId) pushAddressBarState();
-  });
-  view.webContents.on('found-in-page', (_e, result) => {
-    if (account.id === activeTabId) sendToBrowserChrome('find-results', result);
-  });
-  view.webContents.on('page-favicon-updated', (_e, favicons) => {
-    entry.faviconUrl = (favicons && favicons[0]) || null;
-    broadcastFavicon(account.id);
-  });
-  view.webContents.on('audio-state-changed', (_e, audible) => {
-    entry.isAudible = audible;
-    sendTabsToChrome();
-  });
-  view.webContents.on('before-input-event', handleShortcutInput);
-  view.webContents.on('render-process-gone', (_e, details) => {
-    if (details.reason === 'clean-exit') return;
-    try {
-      view.webContents.reload();
-    } catch (err) {
-      // best-effort
-    }
-  });
-  view.webContents.on('unresponsive', () => {
-    entry.unresponsiveSince = Date.now();
-  });
-  view.webContents.on('responsive', () => {
-    entry.unresponsiveSince = null;
-  });
-
-  webContentsIdToTabId.set(view.webContents.id, account.id);
-
-  // Muted until it's actually the tab on screen — a background tab
-  // playing audio you never asked to hear is exactly what this app is
-  // meant to prevent.
-  try {
-    view.webContents.setAudioMuted(true);
-  } catch (err) {
-    // best-effort
-  }
-
-  entry.view = view;
-  entry.cold = false;
-  scheduleAutoRefresh(account.id);
-}
-
-function openAccountTab(account, { activate = true, show = true } = {}) {
-  const detached = detachedWindows.get(account.id);
-  if (detached && !detached.win.isDestroyed()) {
-    detached.win.show();
-    detached.win.focus();
-    return detached;
-  }
-
-  ensureBrowserWindow();
-  let entry = tabs.get(account.id);
-
-  if (!entry) {
-    entry = {
-      view: null,
-      cold: true,
-      account,
-      state: 'paused',
-      thumbInterval: null,
-      hasActivity: false,
-      unreadCount: 0,
-      lastTitle: null,
-      faviconUrl: null,
-      isAudible: false,
-      userMuted: false,
-      unresponsiveSince: null,
-      notified: false,
-      autoRefreshTimer: null
-    };
-    tabs.set(account.id, entry);
-    tabOrder.push(account.id);
-  }
-
-  if (activate) {
-    if (entry.cold) materializeTabView(entry);
-    activateTab(account.id, { show });
-  } else {
-    sendTabsToChrome();
-    broadcastAccountState(account.id, 'paused');
-    saveSession();
-  }
-
-  return entry;
-}
-
-function activateTab(id, { show = true } = {}) {
-  const entry = tabs.get(id);
-  if (!entry) return;
-  ensureBrowserWindow();
-  if (entry.cold) materializeTabView(entry);
-
-  if (activeTabId && activeTabId !== id) {
-    const prev = tabs.get(activeTabId);
-    if (prev && prev.view) {
-      browserWindow.contentView.removeChildView(prev.view);
-      stopThumbnailLoop(activeTabId);
-      prev.state = 'paused';
-      try { prev.view.webContents.setAudioMuted(true); } catch (err) { /* best-effort */ }
-      broadcastAccountState(activeTabId, 'paused');
-    }
-  }
-
-  browserWindow.contentView.addChildView(entry.view);
-  activeTabId = id;
-  entry.state = 'active';
-  try { entry.view.webContents.setAudioMuted(entry.userMuted); } catch (err) { /* best-effort */ }
-  lastActivity.set(id, Date.now());
-  layoutActiveView();
-  startThumbnailLoop(id);
-  broadcastAccountState(id, 'active');
-  clearActivity(id); // you're looking at it now, so any "unread" is seen
-  sendTabsToChrome();
-  pushAddressBarState();
-  saveSession();
-
-  if (show) {
-    browserWindow.show();
-    browserWindow.focus();
-  }
-}
-
-function closeTab(id) {
-  const entry = tabs.get(id);
-  if (!entry) return;
-
-  stopThumbnailLoop(id);
-  if (entry.autoRefreshTimer) clearInterval(entry.autoRefreshTimer);
-
-  if (entry.view) {
-    if (browserWindow && !browserWindow.isDestroyed() && id === activeTabId) {
-      browserWindow.contentView.removeChildView(entry.view);
-    }
-    webContentsIdToTabId.delete(entry.view.webContents.id);
-    try {
-      entry.view.webContents.close();
-    } catch (err) {
-      // best-effort teardown
-    }
-  }
-  lastActivity.delete(id);
-
+function close(id = active) {
+  const t = tabs.get(id), ids = [...tabs.keys()], i = ids.indexOf(id);
+  if (!t) return;
+  if (t.url) closed.push({ url: t.url, acc: t.acc });
+  if (t.view) { win.contentView.removeChildView(t.view); t.view.webContents.close(); }
   tabs.delete(id);
-  tabOrder = tabOrder.filter((t) => t !== id);
-
-  closedTabsStack.push(id);
-  if (closedTabsStack.length > CLOSED_STACK_LIMIT) closedTabsStack.shift();
-
-  if (activeTabId === id) {
-    activeTabId = null;
-    const next = tabOrder[tabOrder.length - 1];
-    if (next) activateTab(next);
-  }
-
-  broadcastAccountState(id, 'closed');
-  sendTabsToChrome();
-  updateOverlayIcon();
-  saveSession();
+  if (split === id) split = null;
+  if (!tabs.size) return open();
+  if (active === id) active = ids[i + 1] || ids[i - 1];
+  layout(); save();
 }
 
-function scheduleAutoRefresh(id) {
-  const entry = tabs.get(id);
-  if (!entry) return;
-  if (entry.autoRefreshTimer) {
-    clearInterval(entry.autoRefreshTimer);
-    entry.autoRefreshTimer = null;
-  }
-  const minutes = entry.account.autoRefreshMinutes || 0;
-  if (minutes > 0) {
-    entry.autoRefreshTimer = setInterval(() => {
-      try { entry.view.webContents.reload(); } catch (err) { /* best-effort */ }
-    }, minutes * 60 * 1000);
-  }
-}
-
-function setActiveZoom(factor) {
-  if (!activeTabId) return;
-  const entry = tabs.get(activeTabId);
-  if (!entry) return;
-  const clamped = Math.max(0.25, Math.min(3, factor));
-  try { entry.view.webContents.setZoomFactor(clamped); } catch (err) { /* best-effort */ }
-  entry.account.zoomFactor = clamped;
-  store.update(activeTabId, { zoomFactor: clamped });
-  pushAddressBarState();
-}
-
-function adjustActiveZoom(delta) {
-  if (!activeTabId) return;
-  const entry = tabs.get(activeTabId);
-  if (!entry) return;
-  const current = entry.account.zoomFactor || 1;
-  setActiveZoom(current + delta);
-}
-
-function tabStateFor(id) {
-  if (detachedWindows.has(id)) return 'detached';
-  const entry = tabs.get(id);
-  return entry ? entry.state : 'closed';
-}
-
-function reopenLastClosedTab() {
-  while (closedTabsStack.length) {
-    const id = closedTabsStack.pop();
-    if (tabs.has(id)) continue; // already reopened some other way
-    const account = store.get(id);
-    if (account) {
-      openAccountTab(account);
-      return;
-    }
-    // account was deleted since — skip it and try the next one back
-  }
-}
-
-function orderedTabIds() {
-  return displayOrderedTabs().map((entry) => entry.account.id);
-}
-
-function activateRelativeTab(delta) {
-  const order = orderedTabIds();
-  if (!order.length) return;
-  const idx = order.indexOf(activeTabId);
-  const next = order[(idx + delta + order.length) % order.length];
-  if (next) activateTab(next);
-}
-
-function activateTabAtPosition(n) {
-  const order = orderedTabIds();
-  const id = order[n - 1];
-  if (id) activateTab(id);
-}
-
-// Shared across the chrome window's own webContents AND every tab's
-// webContents — a WebContentsView has its own focus, so shortcuts have to
-// be caught wherever the keypress actually lands, not just in the strip.
-function handleShortcutInput(event, input) {
-  if (input.type !== 'keyDown') return;
-  const ctrl = input.control || input.meta;
-  if (!ctrl) return;
-
-  if (input.key === 'Tab') {
-    event.preventDefault();
-    activateRelativeTab(input.shift ? -1 : 1);
-  } else if (input.key.toLowerCase() === 'w') {
-    event.preventDefault();
-    if (activeTabId) closeTab(activeTabId);
-  } else if (input.key.toLowerCase() === 't' && input.shift) {
-    event.preventDefault();
-    reopenLastClosedTab();
-  } else if (input.key.toLowerCase() === 'f' && !input.shift) {
-    event.preventDefault();
-    sendToBrowserChrome('show-find-bar');
-  } else if (input.key === '=' || input.key === '+') {
-    event.preventDefault();
-    adjustActiveZoom(0.1);
-  } else if (input.key === '-') {
-    event.preventDefault();
-    adjustActiveZoom(-0.1);
-  } else if (input.key === '0') {
-    event.preventDefault();
-    setActiveZoom(1);
-  } else if (/^[1-9]$/.test(input.key)) {
-    event.preventDefault();
-    activateTabAtPosition(parseInt(input.key, 10));
-  }
-}
-
-// A detached window's webContents keeps the `handleShortcutInput`
-// listener it was given back when it was a normal tab (EventEmitter
-// listeners don't move with the view) — so without this, every one of
-// those shortcuts (tab-switch, Ctrl+W, find, even zoom) would silently
-// act on the MAIN window's active tab instead of the detached one the
-// user is actually looking at. This replaces that listener with one
-// scoped to just this window: only the shortcuts that make sense for a
-// single, chromeless account window.
-function handleDetachedShortcutInput(id) {
-  return (event, input) => {
-    if (input.type !== 'keyDown') return;
-    const ctrl = input.control || input.meta;
-    if (!ctrl) return;
-    const detached = detachedWindows.get(id);
-    if (!detached || detached.win.isDestroyed()) return;
-
-    if (input.key.toLowerCase() === 'w') {
-      event.preventDefault();
-      detached.win.close();
-    } else if (input.key === '=' || input.key === '+') {
-      event.preventDefault();
-      setDetachedZoom(id, (detached.account.zoomFactor || 1) + 0.1);
-    } else if (input.key === '-') {
-      event.preventDefault();
-      setDetachedZoom(id, (detached.account.zoomFactor || 1) - 0.1);
-    } else if (input.key === '0') {
-      event.preventDefault();
-      setDetachedZoom(id, 1);
-    }
-    // Tab cycling, Ctrl+1-9, find-in-page, and reopen-last-closed all
-    // depend on the main tab strip/find bar, which a detached window
-    // doesn't have — intentionally left unhandled here rather than
-    // falling through to the main-window versions.
-  };
-}
-
-function setDetachedZoom(id, factor) {
-  const detached = detachedWindows.get(id);
-  if (!detached) return;
-  const clamped = Math.max(0.25, Math.min(3, factor));
-  try { detached.view.webContents.setZoomFactor(clamped); } catch (err) { /* best-effort */ }
-  detached.account.zoomFactor = clamped;
-  store.update(id, { zoomFactor: clamped });
-}
-
-function togglePin(id) {
-  const account = store.get(id);
-  if (!account) return;
-  const updated = store.update(id, { pinned: !account.pinned });
-  const entry = tabs.get(id);
-  if (entry) entry.account.pinned = updated.pinned;
-  sendTabsToChrome();
-  refreshTrayMenu();
-}
-
-function duplicateAccount(id) {
-  const account = store.get(id);
-  if (!account) return;
-  store.create({
-    name: `${account.name} (copy)`,
-    color: account.color,
-    startUrl: account.startUrl,
-    group: account.group
-  });
-  sendToLauncher('accounts-changed');
-  refreshTrayMenu();
-}
-
-function closeOtherTabs(keepId) {
-  for (const id of [...tabOrder]) {
-    if (id === keepId) continue;
-    const entry = tabs.get(id);
-    if (entry && entry.account.pinned) continue;
-    closeTab(id);
-  }
-}
-
-function detachTab(id) {
-  const entry = tabs.get(id);
-  if (!entry) return;
-  if (entry.cold) materializeTabView(entry);
-
-  // Pull it out of normal tab bookkeeping first — same cleanup as closing
-  // a tab, minus destroying the webContents (it moves house, doesn't die).
-  stopThumbnailLoop(id);
-  if (entry.autoRefreshTimer) clearInterval(entry.autoRefreshTimer);
-  if (browserWindow && !browserWindow.isDestroyed() && id === activeTabId) {
-    browserWindow.contentView.removeChildView(entry.view);
-  }
-  tabs.delete(id);
-  tabOrder = tabOrder.filter((t) => t !== id);
-  if (activeTabId === id) {
-    activeTabId = null;
-    const next = tabOrder[tabOrder.length - 1];
-    if (next) activateTab(next);
-  }
-  sendTabsToChrome();
-
-  const win = new BrowserWindow({
-    width: 1100,
-    height: 750,
-    title: entry.account.name,
-    backgroundColor: '#0b0c10',
-    icon: APP_ICON,
-    webPreferences: {}
-  });
-  win.contentView.addChildView(entry.view);
-  try { entry.view.webContents.setAudioMuted(false); } catch (err) { /* best-effort */ }
-  entry.view.webContents.removeListener('before-input-event', handleShortcutInput);
-  entry.view.webContents.on('before-input-event', handleDetachedShortcutInput(id));
-
-  const layout = () => {
-    const { width, height } = win.getContentBounds();
-    entry.view.setBounds({ x: 0, y: 0, width, height });
-  };
-  layout();
-  win.on('resize', layout);
-
-  const thumbInterval = setInterval(() => captureThumbnail(id), 4000);
-
-  win.on('closed', () => {
-    clearInterval(thumbInterval);
-    detachedWindows.delete(id);
-    try { entry.view.webContents.close(); } catch (err) { /* best-effort */ }
-    closedTabsStack.push(id);
-    if (closedTabsStack.length > CLOSED_STACK_LIMIT) closedTabsStack.shift();
-    broadcastAccountState(id, 'closed');
-  });
-
-  detachedWindows.set(id, { win, view: entry.view, account: entry.account });
-  broadcastAccountState(id, 'detached');
-  refreshTrayMenu();
-}
-
-function showTabContextMenu(id) {
-  const entry = tabs.get(id);
-  if (!entry || !browserWindow || browserWindow.isDestroyed()) return;
-
-  const template = [
-    {
-      label: entry.account.pinned ? 'Unpin tab' : 'Pin tab',
-      click: () => togglePin(id)
-    },
-    {
-      label: 'Detach into new window',
-      click: () => detachTab(id)
-    },
-    {
-      label: 'Duplicate account (new blank session)',
-      click: () => duplicateAccount(id)
-    },
+const actions = {
+  ready: () => { layout(); checkGoogle(); },
+  settings: openSettings,
+  ui: ([k, v]) => {
+    if (!(k in LOOK) || k === 'image') return;
+    (state.ui ||= {})[k] = typeof LOOK[k] === 'number' ? Number(v) : v;
+    if (k === 'theme') nativeTheme.themeSource = v;
+    push(); save();
+  },
+  widgets: list => { state.widgets = list; push(); save(); },
+  sites: list => { state.sites = list || undefined; push(); save(); },
+  image: async () => {
+    const r = await dialog.showOpenDialog(win, { properties: ['openFile'], filters: [{ name: 'Pictures', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif'] }] });
+    if (r.canceled) return;
+    const to = path.join(app.getPath('userData'), 'background' + path.extname(r.filePaths[0]));
+    fs.copyFileSync(r.filePaths[0], to);
+    Object.assign(state.ui ||= {}, { image: pathToFileURL(to).href + '?v=' + Date.now(), bg: 'image' });
+    push(); save();
+  },
+  set: ([k, v]) => {
+    if (k === 'startup') app.setLoginItemSettings({ openAtLogin: !!v });
+    else if (['engine', 'tray', 'sleep'].includes(k)) state[k] = k === 'sleep' ? Number(v) : v;
+    push(); save();
+  },
+  edit: ([id, patch]) => { accounts.update(id, patch); push(); },
+  del: id => removeProfile(accounts.get(id)),
+  signin: signIn,
+  manage: id => open('https://myaccount.google.com/', id),
+  addgoogle: () => signIn(accounts.create({ name: 'Account ' + (accounts.list().length + 1) }).id),
+  signout: async id => {
+    const jar = session.fromPartition(accounts.get(id).partition).cookies;
+    for (const c of await jar.get({})) if (/(google\.[a-z.]+|youtube\.com)$/.test(c.domain))
+      await jar.remove(`https://${c.domain.replace(/^\./, '')}${c.path}`, c.name);
+    if (state.emails) delete state.emails[id];
+    save(); reloadProfile(id); checkGoogle();
+  },
+  wipe: async () => {
+    const acc = accounts.get(tabs.get(active).acc);
+    const r = await ask(`Clear all browsing data for “${acc.name}”?`, 'Clear', 'Cancel');
+    if (r.response !== 1) return;
+    const s = session.fromPartition(acc.partition);
+    await s.clearStorageData(); await s.clearCache();
+    history.clear(acc.id); if (state.emails) delete state.emails[acc.id];
+    save(); reloadProfile(acc.id); checkGoogle();
+  },
+  min: () => win.minimize(),
+  max: () => win.isMaximized() ? win.unmaximize() : win.maximize(),
+  quit: () => win.close(),
+  chrome: ([color, symbolColor]) => { if (process.platform === 'win32') win.setTitleBarOverlay({ color, symbolColor, height: 39 }); },
+  new: a => open('', a),
+  select: id => { active = id; if (split === id) split = null; layout(); },
+  close,
+  go: s => { const t = tabs.get(active); delete t.page; delete t.error; t.url = toURL(s); if (t.view) t.view.webContents.loadURL(t.url).catch(() => {}); layout(); },
+  back: () => tabs.get(active).view?.webContents.goBack(),
+  fwd: () => tabs.get(active).view?.webContents.goForward(),
+  reload: () => { const t = tabs.get(active); if (t.error) t.view.webContents.loadURL(t.url).catch(() => {}); else t.view?.webContents.reload(); },
+  menu: id => {
+    const t = tabs.get(id), wc = t.view?.webContents;
+    popup([
+      { label: t.pinned ? 'Unpin' : 'Pin', click: () => { t.pinned = !t.pinned; push(); save(); } },
+      { label: t.muted ? 'Unmute' : 'Mute', click: () => { t.muted = !t.muted; wc?.setAudioMuted(t.muted); push(); save(); } },
+      { label: 'Duplicate', click: () => open(t.url, t.acc) },
+      { label: 'Split view', enabled: id !== active, click: () => actions.split(id) },
+      { label: 'Sleep now', enabled: !!t.view && id !== active && id !== split, click: () => sleep(t) },
+      { label: 'Auto-refresh', submenu: [0, 1, 5, 15, 60].map(n => ({ label: n ? n + ' min' : 'Off', type: 'radio', checked: (t.every || 0) === n, click: () => { t.every = n; t.fresh = Date.now(); save(); } })) },
+      { type: 'separator' },
+      { label: 'Close', click: () => close(id) },
+      { label: 'Close others', click: () => [...tabs.values()].filter(o => o.id !== id && !o.pinned).forEach(o => { active = id; close(o.id); }) }
+    ]);
+  },
+  move: ([from, to]) => {
+    const list = [...tabs], i = list.findIndex(x => x[0] === from), j = list.findIndex(x => x[0] === to);
+    if (i < 0 || j < 0) return;
+    list.splice(j, 0, ...list.splice(i, 1));
+    tabs.clear(); list.forEach(([k, v]) => tabs.set(k, v)); push(); save();
+  },
+  profiles: () => popup([
+    ...accounts.list().map(a => ({ label: a.name, dot: a.color, checked: a.id === tabs.get(active).acc, click: () => open('', a.id) })),
     { type: 'separator' },
-    { label: 'Close tab', click: () => closeTab(id) },
-    { label: 'Close other tabs', click: () => closeOtherTabs(id) }
-  ];
-
-  Menu.buildFromTemplate(template).popup({ window: browserWindow });
-}
-
-// ---------------------------------------------------------------------
-// Session persistence — reopen last session's tabs on next launch
-// ---------------------------------------------------------------------
-
-function saveSession() {
-  if (!sessionStore) return;
-  sessionStore.save({
-    openTabIds: [...tabOrder],
-    activeTabId,
-    wasVisible: !!(browserWindow && !browserWindow.isDestroyed() && browserWindow.isVisible())
-  });
-}
-
-function restoreSession() {
-  const saved = sessionStore.load();
-  if (!saved.openTabIds.length) return;
-
-  for (const id of saved.openTabIds) {
-    const account = store.get(id);
-    if (!account) continue;
-    const isActive = id === saved.activeTabId;
-    openAccountTab(account, { activate: isActive, show: false });
-  }
-
-  if (saved.wasVisible && browserWindow && !browserWindow.isDestroyed()) {
-    browserWindow.show();
-    browserWindow.focus();
-  }
-}
-
-// ---------------------------------------------------------------------
-// Idle auto-pause — if the active tab sits untouched, hide the browser
-// window the same way a manual minimize would.
-// ---------------------------------------------------------------------
-
-function checkIdle() {
-  if (!activeTabId) return;
-  if (!browserWindow || browserWindow.isDestroyed() || !browserWindow.isVisible()) return;
-  const last = lastActivity.get(activeTabId) || 0;
-  const timeoutMs = (settingsStore.get().idleTimeoutMinutes || 15) * 60 * 1000;
-  if (timeoutMs > 0 && Date.now() - last > timeoutMs) {
-    hideBrowserWindow();
-  }
-}
-
-function checkUnresponsiveTabs() {
-  for (const entry of tabs.values()) {
-    if (entry.unresponsiveSince && Date.now() - entry.unresponsiveSince > UNRESPONSIVE_RELOAD_MS) {
-      entry.unresponsiveSince = null;
-      try {
-        entry.view.webContents.reload();
-      } catch (err) {
-        // best-effort
-      }
-    }
-  }
-}
-
-// ---------------------------------------------------------------------
-// System tray
-// ---------------------------------------------------------------------
-
-function createTray() {
-  const icon = nativeImage.createFromPath(TRAY_ICON);
-  tray = new Tray(icon.resize({ width: 16, height: 16 }));
-  tray.setToolTip('Nexo Browser');
-  tray.on('click', () => showLauncherWindow());
-  refreshTrayMenu();
-}
-
-function refreshTrayMenu() {
-  if (!tray) return;
-  const accounts = store ? store.list() : [];
-
-  const accountItems = accounts.map((acc) => {
-    const entry = tabs.get(acc.id);
-    const state = tabStateFor(acc.id);
-    const marker = state === 'active' ? '●' : state === 'detached' ? '◆' : entry && (entry.hasActivity || entry.unreadCount > 0) ? '◉' : '○';
-    return { label: `${marker}  ${acc.name}`, click: () => openAccountTab(acc) };
-  });
-
-  const template = [
-    { label: 'Show dashboard', click: () => showLauncherWindow() },
-    {
-      label: 'Show browser',
-      enabled: tabs.size > 0,
-      click: () => {
-        if (browserWindow && !browserWindow.isDestroyed()) {
-          browserWindow.show();
-          browserWindow.focus();
-        }
-      }
-    },
-    { type: 'separator' },
-    ...(accountItems.length ? accountItems : [{ label: 'No accounts yet', enabled: false }]),
-    { type: 'separator' },
-    {
-      label: 'Reopen last closed tab',
-      enabled: closedTabsStack.length > 0,
-      click: () => reopenLastClosedTab()
-    },
-    {
-      label: 'Pause browser (hide all tabs)',
-      enabled: !!(browserWindow && !browserWindow.isDestroyed() && browserWindow.isVisible()),
-      click: () => hideBrowserWindow()
-    },
-    { type: 'separator' },
-    {
-      label: 'Check for updates',
-      click: () => checkForUpdates()
-    },
-    { type: 'separator' },
-    {
-      label: 'Quit Nexo Browser',
-      click: () => {
-        isQuitting = true;
-        app.quit();
-      }
-    }
-  ];
-
-  tray.setContextMenu(Menu.buildFromTemplate(template));
-}
-
-// ---------------------------------------------------------------------
-// Settings — idle timeout, hotkey, launch-at-login, notifications, theme
-// ---------------------------------------------------------------------
-
-function registerDashboardHotkey(accelerator) {
-  if (currentHotkey) {
-    try { globalShortcut.unregister(currentHotkey); } catch (err) { /* best-effort */ }
-    currentHotkey = null;
-  }
-  if (!accelerator) return true;
-  const ok = globalShortcut.register(accelerator, () => showLauncherWindow());
-  if (ok) currentHotkey = accelerator;
-  return ok;
-}
-
-function applyLoginItemSetting(enabled) {
-  try {
-    app.setLoginItemSettings({
-      openAtLogin: !!enabled,
-      args: ['--hidden']
-    });
-  } catch (err) {
-    // best-effort — not critical to app function
-  }
-}
-
-function broadcastSettings() {
-  const settings = settingsStore.get();
-  if (launcherWindow && !launcherWindow.isDestroyed()) {
-    launcherWindow.webContents.send('settings-updated', settings);
-  }
-  if (browserWindow && !browserWindow.isDestroyed()) {
-    browserWindow.webContents.send('settings-updated', settings);
-  }
-}
-
-function maybeNotify(account, title) {
-  const settings = settingsStore.get();
-  if (!settings.notificationsEnabled) return;
-  if (!Notification.isSupported()) return;
-  const notification = new Notification({
-    title: account.name,
-    body: title || 'New activity',
-    silent: false
-  });
-  notification.on('click', () => openAccountTab(account));
-  notification.show();
-}
-
-// ---------------------------------------------------------------------
-// IPC — dashboard (accounts CRUD + launching)
-// ---------------------------------------------------------------------
-
-ipcMain.handle('accounts:list', () => store.list());
-
-ipcMain.handle('accounts:create', (_e, payload) => {
-  const account = store.create({
-    autoRefreshMinutes: settingsStore.get().defaultAutoRefreshMinutes || 0,
-    ...(payload || {})
-  });
-  refreshTrayMenu();
-  return account;
-});
-
-// Drag-and-drop reorder from the launcher grid — orderedIds is every
-// account id (not just one group) since accountStore keeps one flat list.
-ipcMain.handle('accounts:reorder', (_e, orderedIds) => {
-  if (!Array.isArray(orderedIds)) return store.list();
-  const reordered = store.reorder(orderedIds);
-  sendToLauncher('accounts-changed');
-  return reordered;
-});
-
-ipcMain.handle('accounts:update', (_e, { id, patch }) => {
-  const account = store.update(id, patch || {});
-  const entry = tabs.get(id);
-  if (entry && account) entry.account = account;
-  const detached = detachedWindows.get(id);
-  if (detached && account) {
-    detached.account = account;
-    if (patch && patch.name) detached.win.setTitle(account.name);
-  }
-  sendTabsToChrome();
-  refreshTrayMenu();
-  return account;
-});
-
-ipcMain.handle('accounts:remove', async (_e, { id, wipeData }) => {
-  const account = store.get(id);
-  const detached = detachedWindows.get(id);
-  if (detached && !detached.win.isDestroyed()) {
-    detached.win.close(); // triggers its own 'closed' cleanup
-  }
-  closeTab(id);
-  if (account && wipeData) {
-    try {
-      await session.fromPartition(account.partition).clearStorageData();
-    } catch (err) {
-      // best-effort — account record is removed either way
-    }
-  }
-  const result = store.remove(id);
-  refreshTrayMenu();
-  return result;
-});
-
-ipcMain.handle('accounts:open', (_e, id) => {
-  const account = store.get(id);
-  if (!account) return null;
-  openAccountTab(account);
-  return { id, state: 'active' };
-});
-
-// Bulk launch: open several accounts as tabs in one shot. Each is loaded
-// in turn; only the last one ends up active, the rest land straight into
-// the paused state, which is exactly what a background tab should be.
-ipcMain.handle('accounts:openMany', (_e, ids) => {
-  const validIds = Array.isArray(ids) ? ids : [];
-  let lastId = null;
-  for (const id of validIds) {
-    const account = store.get(id);
-    if (!account) continue;
-    openAccountTab(account);
-    lastId = id;
-  }
-  return { opened: validIds.length, activeId: lastId };
-});
-
-ipcMain.handle('accounts:pause', (_e, id) => {
-  if (id === activeTabId) hideBrowserWindow();
-  return { id, state: tabStateFor(id) };
-});
-
-ipcMain.handle('accounts:getState', (_e, id) => tabStateFor(id));
-
-ipcMain.handle('history:get', (_e, id) => historyStore.get(id));
-
-ipcMain.handle('history:clear', (_e, id) => {
-  historyStore.clear(id);
-  return true;
-});
-
-ipcMain.handle('settings:get', () => settingsStore.get());
-
-ipcMain.handle('diagnostics:getResourceUsage', () => {
-  const metrics = app.getAppMetrics();
-  const byPid = new Map(metrics.map((m) => [m.pid, m]));
-
-  const rows = [];
-  for (const entry of tabs.values()) {
-    if (!entry.view) {
-      rows.push({ id: entry.account.id, name: entry.account.name, state: 'paused', cpuPercent: null, memoryMB: null });
-      continue;
-    }
-    const pid = entry.view.webContents.getOSProcessId();
-    const metric = byPid.get(pid);
-    rows.push({
-      id: entry.account.id,
-      name: entry.account.name,
-      state: entry.state,
-      cpuPercent: metric ? Math.round(metric.cpu.percentCPUUsage * 10) / 10 : null,
-      memoryMB: metric ? Math.round(metric.memory.workingSetSize / 1024) : null
-    });
-  }
-  for (const [id, detached] of detachedWindows) {
-    const pid = detached.view.webContents.getOSProcessId();
-    const metric = byPid.get(pid);
-    rows.push({
-      id,
-      name: detached.account.name,
-      state: 'detached',
-      cpuPercent: metric ? Math.round(metric.cpu.percentCPUUsage * 10) / 10 : null,
-      memoryMB: metric ? Math.round(metric.memory.workingSetSize / 1024) : null
-    });
-  }
-  return rows;
-});
-
-ipcMain.handle('settings:update', (_e, patch) => {
-  const before = settingsStore.get();
-  const updated = settingsStore.update(patch || {});
-
-  if (updated.hotkey !== before.hotkey) {
-    registerDashboardHotkey(updated.hotkey);
-  }
-  if (updated.launchAtLogin !== before.launchAtLogin) {
-    applyLoginItemSetting(updated.launchAtLogin);
-  }
-  if (updated.layoutMode !== before.layoutMode) {
-    applyLayoutMode();
-  }
-  broadcastSettings();
-  return updated;
-});
-
-ipcMain.handle('accounts:export', async () => {
-  const { canceled, filePath } = await dialog.showSaveDialog(launcherWindow, {
-    title: 'Export Nexo Browser accounts',
-    defaultPath: 'nexo-browser-accounts.json',
-    filters: [{ name: 'JSON', extensions: ['json'] }]
-  });
-  if (canceled || !filePath) return { ok: false };
-  fs.writeFileSync(filePath, JSON.stringify(store.list(), null, 2), 'utf-8');
-  return { ok: true, filePath };
-});
-
-ipcMain.handle('accounts:import', async () => {
-  const { canceled, filePaths } = await dialog.showOpenDialog(launcherWindow, {
-    title: 'Import Nexo Browser accounts',
-    properties: ['openFile'],
-    filters: [{ name: 'JSON', extensions: ['json'] }]
-  });
-  if (canceled || !filePaths[0]) return { ok: false };
-  try {
-    const raw = fs.readFileSync(filePaths[0], 'utf-8');
-    const incoming = JSON.parse(raw);
-    if (!Array.isArray(incoming)) throw new Error('File is not a valid export');
-    let added = 0;
-    for (const acc of incoming) {
-      if (store.restore(acc)) added++;
-    }
-    refreshTrayMenu();
-    return { ok: true, added };
-  } catch (err) {
-    return { ok: false, error: String((err && err.message) || err) };
-  }
-});
-
-// ---------------------------------------------------------------------
-// IPC — browser chrome (tab strip)
-// ---------------------------------------------------------------------
-
-ipcMain.handle('tabs:list', () =>
-  displayOrderedTabs().map((entry) => ({
-    id: entry.account.id,
-    name: entry.account.name,
-    color: entry.account.color,
-    pinned: !!entry.account.pinned,
-    faviconUrl: entry.faviconUrl,
-    active: entry.account.id === activeTabId,
-    hasActivity: entry.hasActivity,
-    unreadCount: entry.unreadCount,
-    audible: entry.isAudible,
-    muted: entry.userMuted
-  }))
-);
-
-ipcMain.handle('tabs:activate', (_e, id) => {
-  activateTab(id);
-  return true;
-});
-
-ipcMain.handle('tabs:close', (_e, id) => {
-  closeTab(id);
-  return true;
-});
-
-ipcMain.handle('tabs:openDashboard', () => {
-  showLauncherWindow();
-  return true;
-});
-
-ipcMain.on('tabs:contextMenu', (_e, id) => showTabContextMenu(id));
-
-ipcMain.handle('tabs:reorder', (_e, ids) => {
-  if (!Array.isArray(ids)) return false;
-  const valid = ids.filter((id) => tabs.has(id));
-  for (const id of tabOrder) {
-    if (!valid.includes(id)) valid.push(id); // safety net for anything the renderer's list missed
-  }
-  tabOrder = valid;
-  sendTabsToChrome();
-  saveSession();
-  return true;
-});
-
-ipcMain.handle('tabs:toggleMute', (_e, id) => {
-  const entry = tabs.get(id);
-  if (!entry || !entry.view) return false;
-  entry.userMuted = !entry.userMuted;
-  try {
-    entry.view.webContents.setAudioMuted(id === activeTabId ? entry.userMuted : true);
-  } catch (err) {
-    // best-effort
-  }
-  sendTabsToChrome();
-  return entry.userMuted;
-});
-
-// Bulk control for the tab strip's "mute all" button. Pass explicit
-// `mute` to force a direction, or omit it to just toggle based on
-// whether anything is currently unmuted (mute wins ties, so one
-// noisy tab among many muted ones gets silenced rather than the
-// reverse).
-ipcMain.handle('tabs:muteAll', (_e, mute) => {
-  const shouldMute = typeof mute === 'boolean' ? mute : [...tabs.values()].some((e) => !e.userMuted);
-  for (const [id, entry] of tabs) {
-    entry.userMuted = shouldMute;
-    try {
-      entry.view.webContents.setAudioMuted(id === activeTabId ? shouldMute : true);
-    } catch (err) {
-      // best-effort
-    }
-  }
-  sendTabsToChrome();
-  return shouldMute;
-});
-
-// --- address bar: navigate/back/forward/reload act on whichever tab is active ---
-
-function resolveNavigationInput(input) {
-  const trimmed = input.trim();
-  if (!trimmed) return null;
-  const looksLikeUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) || (/^[^\s]+\.[^\s]{2,}$/.test(trimmed) && !trimmed.includes(' '));
-  if (looksLikeUrl) {
-    return /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
-  }
-  return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
-}
-
-ipcMain.handle('tabs:navigateActive', (_e, input) => {
-  if (!activeTabId) return false;
-  const entry = tabs.get(activeTabId);
-  if (!entry) return false;
-  const url = resolveNavigationInput(String(input || ''));
-  if (!url) return false;
-  entry.view.webContents.loadURL(url);
-  return true;
-});
-
-ipcMain.handle('tabs:goBack', () => {
-  const entry = activeTabId && tabs.get(activeTabId);
-  if (entry && entry.view.webContents.canGoBack()) entry.view.webContents.goBack();
-  return true;
-});
-
-ipcMain.handle('tabs:goForward', () => {
-  const entry = activeTabId && tabs.get(activeTabId);
-  if (entry && entry.view.webContents.canGoForward()) entry.view.webContents.goForward();
-  return true;
-});
-
-ipcMain.handle('tabs:reloadActive', () => {
-  const entry = activeTabId && tabs.get(activeTabId);
-  if (entry) entry.view.webContents.reload();
-  return true;
-});
-
-// Lets the address bar's zoom indicator reset zoom with a click, mirroring
-// the Ctrl+0/+/- keyboard shortcuts that already exist for the active tab.
-ipcMain.handle('tabs:setZoom', (_e, factor) => {
-  setActiveZoom(typeof factor === 'number' ? factor : 1);
-  return true;
-});
-
-ipcMain.handle('tabs:setAutoRefresh', (_e, { id, minutes }) => {
-  const account = store.update(id, { autoRefreshMinutes: Math.max(0, parseInt(minutes, 10) || 0) });
-  const entry = tabs.get(id);
-  if (entry) {
-    entry.account.autoRefreshMinutes = account.autoRefreshMinutes;
-    scheduleAutoRefresh(id);
-    if (id === activeTabId) pushAddressBarState();
-  }
-  return account;
-});
-
-ipcMain.handle('tabs:find', (_e, { query, forward, findNext }) => {
-  const entry = activeTabId && tabs.get(activeTabId);
-  if (!entry) return false;
-  if (!query) {
-    entry.view.webContents.stopFindInPage('clearSelection');
-    return true;
-  }
-  entry.view.webContents.findInPage(query, { forward: forward !== false, findNext: !!findNext });
-  return true;
-});
-
-ipcMain.handle('tabs:stopFind', () => {
-  const entry = activeTabId && tabs.get(activeTabId);
-  if (entry) entry.view.webContents.stopFindInPage('clearSelection');
-  return true;
-});
-
-// Renderer owns the find bar's own show/hide, but only main knows where
-// the native tab view is — so it reports visibility here and we grow or
-// shrink the view's bounds to actually make room for the bar.
-ipcMain.on('tabs:setFindBarVisible', (_e, visible) => {
-  findBarVisible = !!visible;
-  layoutActiveView();
-});
-
-ipcMain.handle('tabs:getAddressState', () => {
-  if (!activeTabId) return null;
-  const entry = tabs.get(activeTabId);
-  if (!entry) return null;
-  const wc = entry.view.webContents;
-  return {
-    id: activeTabId,
-    url: wc.getURL(),
-    canGoBack: wc.canGoBack(),
-    canGoForward: wc.canGoForward(),
-    zoomFactor: entry.account.zoomFactor || 1,
-    autoRefreshMinutes: entry.account.autoRefreshMinutes || 0
-  };
-});
-
-// One-way ping from a tab's activity preload — resets its idle clock.
-ipcMain.on('nexo:tab-activity', (event) => {
-  const id = webContentsIdToTabId.get(event.sender.id);
-  if (id) lastActivity.set(id, Date.now());
-});
-
-// Full backup / restore — unlike Export/Import (which only save
-// name/color/URL), this copies each account's actual session folder, so a
-// restore leaves accounts still signed in. Destination is a plain folder,
-// not a single zip file, so no extra archiving dependency is needed.
-ipcMain.handle('accounts:fullBackup', async () => {
-  const { canceled, filePaths } = await dialog.showOpenDialog(launcherWindow, {
-    title: 'Choose a folder to save the full backup into',
-    properties: ['openDirectory', 'createDirectory']
-  });
-  if (canceled || !filePaths[0]) return { ok: false };
-
-  const destRoot = path.join(filePaths[0], `nexo-browser-backup-${Date.now()}`);
-  fs.mkdirSync(destRoot, { recursive: true });
-
-  const userData = app.getPath('userData');
-  fs.copyFileSync(path.join(userData, 'accounts.json'), path.join(destRoot, 'accounts.json'));
-  try {
-    fs.copyFileSync(path.join(userData, 'session.json'), path.join(destRoot, 'session.json'));
-  } catch (err) {
-    // no session.json yet — fine, nothing open before
-  }
-
-  const partitionsDir = path.join(userData, 'Partitions');
-  const destPartitions = path.join(destRoot, 'Partitions');
-  for (const acc of store.list()) {
-    const folderName = acc.partition.replace(/^persist:/, '');
-    const src = path.join(partitionsDir, folderName);
-    if (fs.existsSync(src)) {
-      fs.cpSync(src, path.join(destPartitions, folderName), { recursive: true });
-    }
-  }
-
-  settingsStore.update({ lastBackupAt: Date.now() });
-  return { ok: true, path: destRoot };
-});
-
-ipcMain.handle('accounts:fullRestore', async () => {
-  const { canceled, filePaths } = await dialog.showOpenDialog(launcherWindow, {
-    title: 'Select a Nexo Browser backup folder',
-    properties: ['openDirectory']
-  });
-  if (canceled || !filePaths[0]) return { ok: false };
-
-  const src = filePaths[0];
-  const accountsFile = path.join(src, 'accounts.json');
-  if (!fs.existsSync(accountsFile)) {
-    return { ok: false, error: 'That folder does not look like a Nexo Browser backup.' };
-  }
-
-  let incoming;
-  try {
-    incoming = JSON.parse(fs.readFileSync(accountsFile, 'utf-8'));
-  } catch (err) {
-    return { ok: false, error: 'Could not read accounts.json in that folder.' };
-  }
-  if (!Array.isArray(incoming)) {
-    return { ok: false, error: 'That backup file looks corrupted.' };
-  }
-
-  let added = 0;
-  for (const acc of incoming) {
-    if (store.restore(acc)) added++;
-  }
-
-  const srcPartitions = path.join(src, 'Partitions');
-  const destPartitions = path.join(app.getPath('userData'), 'Partitions');
-  if (fs.existsSync(srcPartitions)) {
-    for (const folder of fs.readdirSync(srcPartitions)) {
-      fs.cpSync(path.join(srcPartitions, folder), path.join(destPartitions, folder), { recursive: true });
-    }
-  }
-
-  refreshTrayMenu();
-  return { ok: true, added };
-});
-
-// ---------------------------------------------------------------------
-// Auto-update (electron-updater, publishing to GitHub Releases)
-// ---------------------------------------------------------------------
-
-let updaterListenersRegistered = false;
-
-function checkForUpdates() {
-  if (!autoUpdater) return; // module not installed yet — silently skip
-  try {
-    if (!updaterListenersRegistered) {
-      autoUpdater.autoDownload = true;
-      autoUpdater.on('update-downloaded', () => {
-        dialog.showMessageBox(launcherWindow || undefined, {
-          type: 'info',
-          title: 'Nexo Browser update ready',
-          message: 'An update has downloaded. Restart now to install it?',
-          buttons: ['Restart now', 'Later']
-        }).then((result) => {
-          if (result.response === 0) {
-            isQuitting = true;
-            autoUpdater.quitAndInstall();
-          }
-        });
-      });
-      autoUpdater.on('error', () => {
-        // Most common cause: no publish target configured yet, or offline —
-        // neither should ever interrupt someone just using the app.
-      });
-      updaterListenersRegistered = true;
-    }
-    autoUpdater.checkForUpdatesAndNotify();
-  } catch (err) {
-    // best-effort — never let update-checking break the app
-  }
-}
-
-// ---------------------------------------------------------------------
-// Lifecycle
-// ---------------------------------------------------------------------
-
+    { label: 'Add profile…', click: () => { win.webContents.focus(); win.webContents.send('cmd', 'add'); } }
+  ]),
+  more: () => {
+    const acc = accounts.get(tabs.get(active).acc);
+    popup([
+      { label: 'Settings', click: openSettings },
+      { type: 'separator' },
+      { label: 'Rename profile', click: () => { win.webContents.focus(); win.webContents.send('cmd', 'rename'); } },
+      { label: 'Profile colour', submenu: Object.entries({ Violet: '#7c6cf0', Blue: '#2f81f7', Green: '#2ea66f', Orange: '#e8833a', Red: '#e5534b', Pink: '#d6589f' }).map(([label, color]) => ({ label, click: () => { accounts.update(acc.id, { color }); push(); } })) },
+      { label: 'Delete profile…', enabled: accounts.list().length > 1, click: () => removeProfile(acc) },
+      { type: 'separator' },
+      { label: 'Search engine', submenu: Object.keys(ENGINES).map(n => ({ label: n, type: 'radio', checked: (state.engine || 'Google') === n, click: () => { state.engine = n; save(); } })) },
+      { label: 'Keep running in tray', type: 'checkbox', checked: !!state.tray, click: i => { state.tray = i.checked; save(); } },
+      { label: 'Start with Windows', type: 'checkbox', visible: process.platform === 'win32', checked: app.getLoginItemSettings().openAtLogin, click: i => app.setLoginItemSettings({ openAtLogin: i.checked }) },
+      { label: 'Clear this profile’s history', click: () => history.clear(acc.id) }
+    ]);
+  },
+  rename: name => { accounts.update(tabs.get(active).acc, { name }); push(); },
+  split: id => { split = split || id === active ? null : id; layout(); },
+  side: () => { state.side = !state.side; layout(); save(); },
+  shield: () => { state.shield = !state.shield; push(); save(); },
+  star: () => {
+    const t = tabs.get(active); if (!t.url) return;
+    const n = state.bookmarks.filter(b => b.url !== t.url);
+    state.bookmarks = n.length < state.bookmarks.length ? n : [...n, { url: t.url, title: t.title }];
+    push(); save();
+  },
+  profile: name => open('', accounts.create({ name }).id),
+  inset: px => { inset = px; layout(); },
+  find: q => { const wc = tabs.get(active).view?.webContents; if (wc) q ? wc.findInPage(q) : wc.stopFindInPage('clearSelection'); }
+};
+
+if (!app.requestSingleInstanceLock()) app.quit();
+else app.on('second-instance', () => win && show());
+app.on('web-contents-created', (e, wc) => wc.on('will-navigate', (ev, url) => { if (wc === win?.webContents || wc === menuView?.webContents) ev.preventDefault(); }));
 app.whenReady().then(() => {
-  if (typeof WebContentsView !== 'function') {
-    dialog.showErrorBox(
-      'Nexo Browser',
-      'This build needs Electron 30 or newer (for tabbed browsing). ' +
-      'Run "npm install" to make sure the pinned Electron version installed correctly.'
-    );
-    app.quit();
-    return;
-  }
-
-  store = new AccountStore(app.getPath('userData'));
-  sessionStore = new SessionStore(app.getPath('userData'));
-  settingsStore = new SettingsStore(app.getPath('userData'));
-  historyStore = new HistoryStore(app.getPath('userData'));
-
-  const startHidden = process.argv.includes('--hidden');
-  createLauncherWindow(startHidden);
-  createTray();
-  restoreSession();
-
-  setInterval(checkIdle, IDLE_CHECK_INTERVAL_MS);
-  setInterval(checkUnresponsiveTabs, 5000);
-  checkForUpdates();
-
-  registerDashboardHotkey(settingsStore.get().hotkey);
-  applyLoginItemSetting(settingsStore.get().launchAtLogin);
-
-  app.on('activate', () => {
-    showLauncherWindow();
+  if (!app.hasSingleInstanceLock()) return;
+  const dir = app.getPath('userData');
+  accounts = new AccountStore(dir); history = new HistoryStore(dir);
+  if (!accounts.list().length) accounts.create({ name: 'Personal' });
+  state = { side: false, shield: true, bookmarks: [], tabs: [], ...load() };
+  nativeTheme.themeSource = state.ui?.theme || 'system';
+  win = new BrowserWindow({ ...(process.platform === 'win32' && { titleBarStyle: 'hidden', titleBarOverlay: { height: 39 } }), ...(process.platform === 'linux' && { frame: false }), width: 1360, height: 860, minWidth: 720, backgroundColor: '#1c1b22', icon: path.join(__dirname, 'assets/icon-512.png'), webPreferences: { preload: path.join(__dirname, 'preload.js') } });
+  ipcMain.handle('do', (e, name, arg) => e.sender === win.webContents && actions[name]?.(arg));
+  ipcMain.handle('pick', (e, id) => {
+    if (e.sender !== menuView?.webContents) return;
+    win.contentView.removeChildView(menuView);
+    win.webContents.focus();
+    const closed = dismiss; dismiss = null;
+    clicks[id]?.();
+    closed?.();
   });
-});
+  ipcMain.handle('suggest', (e, q) => {
+    const all = [...state.bookmarks, ...history.get(tabs.get(active).acc)], seen = new Set();
+    return all.filter(h => (h.url + h.title).toLowerCase().includes(q.toLowerCase()) && !seen.has(h.url) && seen.add(h.url)).slice(0, 6);
+  });
 
-app.on('before-quit', () => {
-  isQuitting = true;
-  saveSession();
-});
+  const key = (accelerator, fn) => ({ label: accelerator, accelerator, click: fn });
+  const ui = c => () => { win.webContents.focus(); win.webContents.send('cmd', c); };
+  const step = d => () => { const ids = [...tabs.keys()]; actions.select(ids[(ids.indexOf(active) + d + ids.length) % ids.length]); };
+  const zoom = d => () => { const wc = tabs.get(active).view?.webContents; if (wc) wc.setZoomLevel(d ? wc.getZoomLevel() + d : 0); };
+  Menu.setApplicationMenu(Menu.buildFromTemplate([{ role: 'editMenu' }, { label: 'Browser', submenu: [
+    key('CmdOrCtrl+T', () => { open(); ui('url')(); }), key('CmdOrCtrl+W', () => close()),
+    key('CmdOrCtrl+Shift+T', () => { const c = closed.pop(); if (c) open(c.url, c.acc); }),
+    key('CmdOrCtrl+L', ui('url')), key('CmdOrCtrl+F', ui('find')), key('CmdOrCtrl+R', actions.reload), key('F5', actions.reload),
+    key('Alt+Left', actions.back), key('Alt+Right', actions.fwd), key('CmdOrCtrl+D', actions.star), key('CmdOrCtrl+B', actions.side),
+    ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => key('CmdOrCtrl+' + n, () => { const ids = [...tabs.values()].sort((a, b) => !!b.pinned - !!a.pinned).map(t => t.id); const id = n === 9 ? ids.at(-1) : ids[n - 1]; if (id) actions.select(id); })),
+    key('CmdOrCtrl+,', openSettings),
+    key('Ctrl+Tab', step(1)), key('Ctrl+Shift+Tab', step(-1)),
+    key('CmdOrCtrl+=', zoom(0.5)), key('CmdOrCtrl+-', zoom(-0.5)), key('CmdOrCtrl+0', zoom(0)), { role: 'togglefullscreen' }
+  ] }]));
+  win.setMenuBarVisibility(false);
 
-app.on('will-quit', () => {
-  globalShortcut.unregisterAll();
+  for (const t of state.tabs) if (accounts.get(t.acc)) { const id = ++seq; tabs.set(id, { ...t, id, used: 0, asleep: !!t.url }); active ||= id; }
+  win.loadFile('src/ui.html');
+  if (!tabs.size) open();
+  win.on('resize', layout);
+  setInterval(() => {
+    for (const t of tabs.values()) {
+      if (!t.view) continue;
+      if (t.every && Date.now() - (t.fresh || 0) >= t.every * 60000) { t.fresh = Date.now(); t.view.webContents.reload(); }
+      else if (!t.every && !t.pinned && !t.audio && (state.sleep ?? 15) && Date.now() - t.used > (state.sleep ?? 15) * 60000) sleep(t);
+    }
+  }, 30000);
+  tray = new Tray(nativeImage.createFromPath(path.join(__dirname, 'assets/tray-icon.png')).resize({ width: 16, height: 16 }));
+  tray.setToolTip('Nexo Browser');
+  tray.setContextMenu(Menu.buildFromTemplate([{ label: 'Open', click: show }, { label: 'Quit', click: () => app.quit() }]));
+  tray.on('click', show);
+  globalShortcut.register('Ctrl+Alt+N', show);
+  win.on('close', e => { if (state.tray && !quitting) { e.preventDefault(); win.hide(); } });
+  if (app.isPackaged) require('electron-updater').autoUpdater.checkForUpdatesAndNotify().catch(() => {});
 });
-
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
-});
+app.on('before-quit', () => { quitting = true; });
+app.on('window-all-closed', () => app.quit());

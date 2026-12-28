@@ -1,6 +1,6 @@
 {
   "name": "nexo-browser",
-  "version": "2.0.1",
+  "version": "3.0.0",
   "description": "Nexo Browser is a multi-account browser shell that keeps every Google account completely isolated in its own pausable window.",
   "main": "main.js",
   "scripts": {
@@ -26,8 +26,6 @@
       "main.js",
       "preload.js",
       "accountStore.js",
-      "sessionStore.js",
-      "settingsStore.js",
       "historyStore.js",
       "src/**/*",
       "assets/**/*"
